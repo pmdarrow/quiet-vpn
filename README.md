@@ -2,7 +2,7 @@
 
 QuietVPN is a menu bar VPN client for CloudConnexa on Apple Silicon Macs running macOS 26. It replaces OpenVPN Connect for day-to-day use.
 
-<img src="docs/screenshot.png" alt="QuietVPN menu while connected" width="177">
+<img src="docs/screenshot.png" alt="QuietVPN menu while connected" width="231">
 
 ## Why
 
@@ -12,7 +12,7 @@ OpenVPN Connect works, but it's noisy:
 - Every reconnect opens a browser tab for Google sign-in.
 - It sends all of your DNS lookups through the VPN, not just the internal ones.
 
-QuietVPN stays connected and stays out of the way. It starts at login, connects on its own, and reconnects after sleep, network changes and drops. Google sign-in runs in a hidden window. The window appears only when Google really needs you, for example for a password or a 2FA code. Only lookups for internal domains, such as `db.example.com`, go to the VPN's DNS server. Everything else uses your normal DNS.
+QuietVPN stays connected and stays out of the way. It starts at login, connects on its own, and reconnects after sleep, network changes and drops. Google sign-in runs in a hidden window. The window appears only when Google really needs you, for example for a password or a 2FA code. Once you list your internal domains, such as `db.example.com`, only lookups for those go to the VPN's DNS server. Everything else uses your normal DNS.
 
 ## Install
 
@@ -50,8 +50,8 @@ This removes the app, its login item, the helper and its settings. To also clear
 - **Profiles** are read from OpenVPN Connect (`~/Library/Application Support/OpenVPN Connect/profiles`) on every connection. Import there once, then pick it from the **Profile** submenu.
 - **Settings** (chosen profile, internal domains, Google account, menu options) live in `defaults read me.pmdarrow.QuietVPN`. Nothing goes in the Keychain.
 - **Google sign-in** runs in a hidden WebKit window with its own session, separate from your browser. It reuses the account you first signed in with and only appears if Google asks for a password or code. Cookies are stored under `~/Library`; your password never is.
-- **Split DNS**: only the domains in **Internal Domains…** resolve through the VPN, via a temporary macOS resolver entry. The list starts empty, which sends all lookups through the VPN, like OpenVPN Connect. Add your network's internal zones to switch to split DNS. Your normal DNS settings are untouched.
-- **Tunnel**: OpenVPN 3 Core runs in the app. A root helper started by launchd creates the `utun` interface, private-range routes and the DNS entry. It only accepts this app build from your user, never sees your profile or sign-in, and cleans up on disconnect.
+- **Split DNS**: only the domains listed in the **Internal Domains** window resolve through the VPN, via a temporary macOS resolver entry. The list starts empty, which sends all lookups through the VPN, like OpenVPN Connect. Add your network's internal zones to switch to split DNS. Your normal DNS settings are untouched.
+- **Tunnel**: OpenVPN 3 Core runs in the app. A root helper, started by launchd at boot, creates the `utun` interface, routes for the VPN's private ranges and the DNS entry. It only accepts this app build from your user, never sees your profile or sign-in, and cleans up on disconnect.
 - **CloudConnexa**: QuietVPN identifies itself as OpenVPN Connect 3.9.1 (6051), which OpenVPN, Inc. has authorized for interoperability testing, shares device info when asked, and answers posture checks (client info, local time, antivirus).
 
 ## Troubleshooting
@@ -62,4 +62,4 @@ To see why a gateway rejects the connection without changing any network setting
 /Applications/QuietVPN.app/Contents/MacOS/QuietVPN --trace-gateway --summary [profile.ovpn]
 ```
 
-Leave out `--summary` to see the raw gateway messages. Treat that output as sensitive. To check split DNS while connected, run `scutil --dns`. You should see resolvers for your internal suffixes and an unchanged default resolver.
+Leave out `--summary` to see the raw gateway messages. Treat that output as sensitive. To check DNS while connected, run `scutil --dns`. With internal domains set, you should see a resolver for each of them and an unchanged default resolver. With an empty list, the VPN's DNS server is the default resolver.
