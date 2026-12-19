@@ -63,3 +63,7 @@ To see why a gateway rejects the connection without changing any network setting
 ```
 
 Leave out `--summary` to see the raw gateway messages. Treat that output as sensitive. To check DNS while connected, run `scutil --dns`. With internal domains set, you should see a resolver for each of them and an unchanged default resolver. With an empty list, the VPN's DNS server is the default resolver.
+
+## License
+
+QuietVPN is released under the [MIT License](LICENSE). The build downloads and links third-party libraries under their own licenses: OpenVPN 3 Core (used under MPL 2.0), Asio (Boost Software License), OpenSSL 3 (Apache 2.0) and LZ4 (BSD).
