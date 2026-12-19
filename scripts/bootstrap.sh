@@ -30,6 +30,7 @@ flags=(-Os -DNDEBUG -mmacosx-version-min=26.0 -isystem core -isystem asio/asio/i
 # Observe validated inbound messages before Core trims AUTH_FAILED reasons or
 # discards unsupported ACC requests. Also require enough room for an ACC
 # header and payload before Core fragments a reply. Leave pinned sources intact.
+# This patch modifies OpenVPN 3 Core, so it is covered by MPL 2.0, not this project's MIT license.
 mkdir -p overlay/openvpn/client
 patch -s -F 0 -o overlay/openvpn/client/cliproto.hpp core/openvpn/client/cliproto.hpp <<'PATCH'
 @@ -72,1 +72,3 @@

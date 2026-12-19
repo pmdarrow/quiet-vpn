@@ -26,7 +26,7 @@ case "${1:-}" in
     uninstall)
         unload_helper
         sudo /bin/rm -f "$plist" "$tool"
-        echo "Removed QuietVPN's helper. The app and Keychain entry are unchanged."
+        echo "Removed QuietVPN's helper. The app and its settings are unchanged."
         exit 0
         ;;
     check|install) ;;

@@ -39,7 +39,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifications.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
         Settings.register()
         applyRunAtStartup()
-        Profile.migrateFromKeychain()
         hasProfile = Profile.read() != nil
         if !hasProfile { show("Choose a VPN profile") }
         else if Settings.autoConnect() { start() }

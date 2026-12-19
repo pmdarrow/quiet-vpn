@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build
 if [[ ! -f .deps/libOpenVPN.a || scripts/bootstrap.sh -nt .deps/libOpenVPN.a ]]; then scripts/bootstrap.sh; fi
-xcrun clang++ -std=c++17 -mmacosx-version-min=26.0 -fobjc-arc -Os -DQUIETVPN_LOOPBACK_TEST -DUSE_TUN_BUILDER -DUSE_ASIO \
+xcrun clang++ -std=c++17 -mmacosx-version-min=26.0 -fobjc-arc -Os -DUSE_TUN_BUILDER -DUSE_ASIO \
     -DASIO_STANDALONE -DHAVE_LZ4 -DUSE_OPENSSL -isystem .deps/core -isystem .deps/asio/asio/include \
     -c Bridge/Core.mm -o .build/Core.o
 core=(.build/Core.o .deps/libOpenVPN.a -framework SystemConfiguration -framework CoreServices -framework IOKit)

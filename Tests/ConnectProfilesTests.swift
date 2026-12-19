@@ -47,19 +47,4 @@ func testConnectProfiles() throws {
     check(Profile.read(store)?.connectID == "200" && Profile.read(store)?.domains == ["internal"], "remember the chosen profile")
     store.set("../escape", forKey: "connectProfileID")
     check(Profile.read(store) == nil, "ignore an unsafe saved ID")
-    func clear() { ["connectProfileID", "internalDomains"].forEach(store.removeObject(forKey:)) }
-    clear()
-
-    // Keychain entries from earlier versions move to preferences once.
-    func old(_ fields: [String: Any]) throws -> Profile {
-        try PropertyListDecoder().decode(Profile.self, from: PropertyListSerialization.data(
-            fromPropertyList: fields, format: .binary, options: 0))
-    }
-    Profile.migrate(try old(["data": Data([1]), "domains": ["Internal", "db.example.com"], "devicePosture": true]), into: store)
-    check(Profile.read(store) == nil && Profile.savedDomains(store) == ["db.example.com", "internal"],
-          "keep domains from an inline-profile entry, then choose again")
-    clear()
-    Profile.migrate(try old(["connectID": "1700000000000", "domains": ["internal", "bad..name"]]), into: store)
-    check(Profile.read(store)?.connectID == "1700000000000" && Profile.savedDomains(store) == nil,
-          "keep the choice and drop an invalid domain list")
 }
