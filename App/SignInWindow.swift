@@ -16,6 +16,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private let window: NSWindow
     private var reveal: Timer?
     private var watch: Timer?
+    private var trail: NSKeyValueObservation?
 
     // The Google account you signed in with. Later sign-ins choose it from Google's account list.
     private static let accountKey = "signInAccount"
@@ -49,6 +50,18 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.uiDelegate = self
         // A weak wrapper avoids a retain cycle through the content controller.
         webView.configuration.userContentController.add(WeakHandler(self), name: "account")
+        // Log each page the sign-in passes through, including in-page route changes.
+        trail = webView.observe(\.url, options: [.new]) { webView, _ in
+            guard let url = webView.url, url.scheme != "about" else { return }
+            log.notice("Sign-in page: \(Self.place(url), privacy: .public)")
+        }
+    }
+
+    // Site, path and parameter names only. Never parameter values, and hide path parts that look like tokens.
+    static func place(_ url: URL) -> String {
+        let path = url.path.split(separator: "/").map { $0.count > 24 ? "…" : String($0) }.joined(separator: "/")
+        let names = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name) ?? []
+        return (url.host ?? "?") + "/" + path + (names.isEmpty ? "" : " ?" + names.joined(separator: "&"))
     }
 
     var isVisible: Bool { window.isVisible }
@@ -57,6 +70,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     func load(_ url: URL, visible: Bool) {
         stopTimers()
         log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)", privacy: .public)")
+        // Which CloudConnexa sign-in cookies exist, by name only, to tell an expired login from a partial one.
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            let names = cookies.filter { $0.domain.hasSuffix("openvpn.com") && $0.name.hasSuffix("_token") }
+                .map { "\($0.domain) \($0.name)" }.sorted()
+            log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "), privacy: .public)")
+        }
         webView.load(URLRequest(url: url))
         if visible || isVisible {
             show()
@@ -145,6 +164,18 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         }
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        if let url = webView.url { log.notice("Sign-in redirect: \(Self.place(url), privacy: .public)") }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        log.error("Sign-in page failed: \(error.localizedDescription, privacy: .public)")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        log.error("Sign-in page failed to load: \(error.localizedDescription, privacy: .public)")
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if watch != nil { check() }
     }
@@ -159,7 +190,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // Keep pop-ups such as account pickers in the same view.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url { webView.load(URLRequest(url: url)) }
+        if let url = navigationAction.request.url {
+            log.notice("Sign-in pop-up kept in the window: \(Self.place(url), privacy: .public)")
+            webView.load(URLRequest(url: url))
+        }
         return nil
     }
 
