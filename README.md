@@ -56,6 +56,12 @@ This removes the app, its login item, the helper and its settings. To also clear
 
 ## Troubleshooting
 
+To see what QuietVPN did and why it disconnected:
+
+```sh
+log show --last 1d --predicate 'subsystem == "me.pmdarrow.QuietVPN"'
+```
+
 To see why a gateway rejects the connection without changing any network settings:
 
 ```sh

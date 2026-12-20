@@ -56,6 +56,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // Start a sign-in. Hidden attempts show the window if the page asks for input or takes too long.
     func load(_ url: URL, visible: Bool) {
         stopTimers()
+        log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)", privacy: .public)")
         webView.load(URLRequest(url: url))
         if visible || isVisible {
             show()
@@ -86,6 +87,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private func show() {
         stopTimers()
         guard !window.isVisible else { return }
+        log.notice("Sign-in needs you; showing the window")
         window.center()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)

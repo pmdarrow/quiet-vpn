@@ -25,9 +25,13 @@ final class Session {
                 core.run(config, shareDeviceInfo: true, connectIdentity: true,
                          posture: DevicePosture.respond, event: { [weak self, weak link] name, detail, fatal in
                     guard let self else { return }
+                    log.notice("Gateway event: \(name, privacy: .public)\(fatal ? " (fatal)" : "", privacy: .public)")
                     if name == "TUN_RELEASE" { link?.releaseTunnel(); return }
                     guard failure == nil else { return }
-                    if let issue = TunnelIssue.rejection(detail) { failure = issue; self.stop(); return }
+                    if let issue = TunnelIssue.rejection(detail) {
+                        log.notice("Gateway rejected the client: \(detail, privacy: .public)")
+                        failure = issue; self.stop(); return
+                    }
                     switch name {
                     case "INFO" where !detail.isEmpty:
                         guard let url = Login.url(from: detail) else {
@@ -63,12 +67,14 @@ final class Session {
                                               mtu: mtu, domains: domains)
                     do { return try link.establish(plan) }
                     catch {
+                        log.error("Tunnel setup failed: \(String(describing: error), privacy: .public)")
                         failure = (error as? TunnelIssue) ?? .failed
                         self?.stop()
                         return -1
                     }
                 })
             } catch {
+                log.error("Helper or setup error: \(String(describing: error), privacy: .public)")
                 failure = (error as? TunnelIssue) ?? .helper
             }
             link.close()

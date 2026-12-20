@@ -8,6 +8,7 @@
 #include <client/ovpncli.hpp>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/IOKitKeys.h>
+#import <os/log.h>
 #import "Core.h"
 
 // Called by the receive hook in scripts/bootstrap.sh after Core validates UTF-8
@@ -116,6 +117,9 @@ public:
                 detail = str(e.info);
             if (e.name == "AUTH_FAILED" || e.fatal) {
                 NSString *message = str(e.info);
+                // The gateway's reason can name the account, so macOS redacts it by default.
+                static os_log_t gateway = os_log_create("me.pmdarrow.QuietVPN", "gateway");
+                os_log(gateway, "%{public}s: %{private}@", e.name.c_str(), message);
                 if ([message localizedCaseInsensitiveContainsString:@"OpenVPN Connect client installed on this device is not compatible"])
                     detail = @"clientVersionRejected";
                 else if ([message localizedCaseInsensitiveContainsString:@"device posture"])

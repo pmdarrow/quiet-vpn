@@ -13,6 +13,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginURL: URL?
     private var retry: Timer?
     private var backoff = Reconnect()
+    // Sign-in attempts since the last connection; expired sessions get a few fresh tries.
+    private var logins = 0
     private var asleep = false
     private let monitor = NWPathMonitor()
     private var transport: String?
@@ -61,17 +63,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }?.name : nil
         let previous = transport
         transport = next
+        if next != previous { log.notice("Network: \(previous ?? "none", privacy: .public) → \(next ?? "none", privacy: .public)") }
         guard enabled, !asleep, !stopping, let next, next != previous else { return }
         if retry != nil { start() }
         else if connected { session?.reconnect() }
     }
 
     @objc private func sleep() {
+        log.notice("Mac is going to sleep")
         asleep = true
         session?.sleep()
     }
 
     @objc private func wake() {
+        log.notice("Mac woke up")
         asleep = false
         if let session { session.wake() }
         else if enabled && hasProfile { start() }
@@ -80,6 +85,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // One shape for every state: filled only while connected, outlined otherwise.
     // Busy states animate the wave until the next status replaces them.
     private func show(_ text: String, connected: Bool = false, busy: Bool = false) {
+        if text != message { log.notice("Status: \(text, privacy: .public)") }
         message = text
         item.button?.toolTip = "QuietVPN — " + text
         item.button?.image = Icon.menuBar(connected: connected, description: text)
@@ -180,6 +186,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func observe(_ current: Session, _ event: Session.Event) {
         guard session === current else { return }
         if case .finished(let issue) = event {
+            log.notice("Session ended: \(String(describing: issue), privacy: .public)")
             signInWindow.finish()
             connected = false
             session = nil
@@ -190,6 +197,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if restarting { start() }
             // The helper can be slow to start right after login, so keep trying it too.
             else if issue == .network || issue == .helper { scheduleRetry(issue) }
+            // The gateway ends sessions after a while; start over so the hidden sign-in runs again.
+            else if issue == .login && logins < 3 { logins += 1; scheduleRetry(issue) }
             else {
                 problem(issue.description)
             }
@@ -202,6 +211,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             connected = true
             loginURL = nil
             backoff.reset()
+            logins = 0
             show("Connected", connected: true)
         case .connecting:
             connected = false
@@ -244,8 +254,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func connect() {
+        log.notice("Connect requested")
         enabled = true
         backoff.reset()
+        logins = 0
         start()
     }
 
@@ -270,6 +282,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch issue {
         case .helper where helperMissing: show("\(issue.description) · retrying in \(Int(delay))s")
         case .helper: show("Waiting for the QuietVPN helper · retrying in \(Int(delay))s")
+        case .login: show("Signing in again in \(Int(delay))s")
         default: show("Reconnecting in \(Int(delay))s")
         }
         retry = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
@@ -289,11 +302,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func disconnect() {
+        log.notice("Disconnect requested")
         enabled = false
         stop()
     }
 
-    @objc private func quit() { NSApp.terminate(nil) }
+    @objc private func quit() {
+        log.notice("Quit requested")
+        NSApp.terminate(nil)
+    }
 
     // Profile ▸ lists OpenVPN Connect's saved profiles, with a checkmark on the one in use.
     private func profileMenu() -> NSMenu {
