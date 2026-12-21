@@ -5,8 +5,10 @@ import WebKit
 // its own persistent session, so once you have signed in to Google here, later sign-ins usually finish
 // by themselves while the window stays hidden. The window appears only when the page needs you.
 final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, NSWindowDelegate {
-    // How long a hidden sign-in may run before QuietVPN shows it anyway.
+    // How long a hidden sign-in may sit on one page before QuietVPN shows it anyway. Each new page
+    // restarts the wait, so a slow network doesn't bring up the window, up to a limit for the whole attempt.
     static let patience: TimeInterval = 12
+    static let limit: TimeInterval = 60
 
     // Called when the window appears, and when you close it to cancel the sign-in.
     var onReveal: (() -> Void)?
@@ -15,6 +17,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private let webView: WKWebView
     private let window: NSWindow
     private var reveal: Timer?
+    private var started = Date()
     private var watch: Timer?
     private var trail: NSKeyValueObservation?
 
@@ -51,9 +54,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         // A weak wrapper avoids a retain cycle through the content controller.
         webView.configuration.userContentController.add(WeakHandler(self), name: "account")
         // Log each page the sign-in passes through, including in-page route changes.
-        trail = webView.observe(\.url, options: [.new]) { webView, _ in
+        trail = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
             guard let url = webView.url, url.scheme != "about" else { return }
             log.notice("Sign-in page: \(Self.place(url), privacy: .public)")
+            self?.wait()
         }
     }
 
@@ -80,11 +84,20 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         if visible || isVisible {
             show()
         } else {
-            reveal = Timer.scheduledTimer(withTimeInterval: Self.patience, repeats: false) { [weak self] _ in
-                self?.show()
-            }
+            started = Date()
             // Google moves between steps without loading new pages, so keep checking the page.
             watch = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.check() }
+            wait()
+        }
+    }
+
+    // Restart the wait for a hidden sign-in that is still moving between pages.
+    private func wait() {
+        guard watch != nil, !window.isVisible else { return }
+        let left = Self.limit - Date().timeIntervalSince(started)
+        reveal?.invalidate()
+        reveal = Timer.scheduledTimer(withTimeInterval: max(0, min(Self.patience, left)), repeats: false) { [weak self] _ in
+            self?.show("it is taking too long")
         }
     }
 
@@ -103,10 +116,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.loadHTMLString("", baseURL: nil)
     }
 
-    private func show() {
+    private func show(_ reason: String = "a sign-in was already showing") {
         stopTimers()
         guard !window.isVisible else { return }
-        log.notice("Sign-in needs you; showing the window")
+        log.notice("Showing the sign-in window because \(reason, privacy: .public)")
         window.center()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -160,7 +173,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         let account = (self.account ?? "").lowercased()
         let literal = String(decoding: (try? JSONSerialization.data(withJSONObject: [account])) ?? Data("[\"\"]".utf8), as: UTF8.self)
         webView.evaluateJavaScript("\(Self.inspect)(\(literal)[0])") { [weak self] result, _ in
-            if result as? String == "needs" { self?.show() }
+            if result as? String == "needs" { self?.show("the page asks for input") }
         }
     }
 

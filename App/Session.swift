@@ -18,6 +18,8 @@ final class Session {
         worker.async { [self] in
             var failure: TunnelIssue?
             var waiting = false
+            // Core repeats some events, such as RECONNECTING every few seconds offline. Log each run once.
+            var last = "", repeats = 0
             let link = TunnelLink { [weak self] in self?.stop() }
             do {
                 try link.prepare()
@@ -25,7 +27,12 @@ final class Session {
                 core.run(config, shareDeviceInfo: true, connectIdentity: true,
                          posture: DevicePosture.respond, event: { [weak self, weak link] name, detail, fatal in
                     guard let self else { return }
-                    log.notice("Gateway event: \(name, privacy: .public)\(fatal ? " (fatal)" : "", privacy: .public)")
+                    if name == last && !fatal { repeats += 1 } else {
+                        if repeats > 0 { log.notice("Gateway event: \(last, privacy: .public) repeated \(repeats) more times") }
+                        log.notice("Gateway event: \(name, privacy: .public)\(fatal ? " (fatal)" : "", privacy: .public)")
+                        last = name
+                        repeats = 0
+                    }
                     if name == "TUN_RELEASE" { link?.releaseTunnel(); return }
                     guard failure == nil else { return }
                     if let issue = TunnelIssue.rejection(detail) {
