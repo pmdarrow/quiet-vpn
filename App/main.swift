@@ -18,6 +18,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var asleep = false
     private let monitor = NWPathMonitor()
     private var transport: String?
+    // The monitor's first report is the network at launch, not a change.
+    private var pathKnown = false
     private var connected = false
     private var connectedSince: Date?
     private var clock: Timer?
@@ -63,6 +65,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }?.name : nil
         let previous = transport
         transport = next
+        guard pathKnown else {
+            pathKnown = true
+            log.notice("Network at launch: \(next ?? "none", privacy: .public)")
+            return
+        }
         if next != previous { log.notice("Network: \(previous ?? "none", privacy: .public) → \(next ?? "none", privacy: .public)") }
         guard enabled, !asleep, !stopping, let next, next != previous else { return }
         if retry != nil { start() }
