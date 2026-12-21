@@ -66,7 +66,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if next != previous { log.notice("Network: \(previous ?? "none", privacy: .public) → \(next ?? "none", privacy: .public)") }
         guard enabled, !asleep, !stopping, let next, next != previous else { return }
         if retry != nil { start() }
-        else if connected { session?.reconnect() }
+        // Also cut short Core's wait between attempts when a network appears mid-reconnect,
+        // but leave a sign-in in progress alone.
+        else if session != nil && loginURL == nil {
+            log.notice("Network changed; reconnecting now")
+            session?.reconnect()
+        }
     }
 
     @objc private func sleep() {
