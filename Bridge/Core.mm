@@ -32,8 +32,8 @@ NSString *str(const std::string &s) {
     return [NSString stringWithUTF8String:s.c_str()] ?: @"";
 }
 
-// OpenVPN Connect for macOS release presented with connectIdentity, with
-// permission from OpenVPN, Inc. Only these non-secret software identifiers change.
+// OpenVPN Connect for macOS release presented with connectIdentity.
+// Only these non-secret software identifiers change.
 constexpr char connectRelease[] = "3.9.1-6051";
 
 // Read the current Mac's identity locally. No ID is persisted or read from Connect.
