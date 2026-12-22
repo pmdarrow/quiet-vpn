@@ -26,14 +26,21 @@ func testDevicePosture() throws {
     let both = try reply(#""client_info":true,"localtime":true"#)
     check(both.count == 5 && both["localtime"] != nil && both["client_info"] != nil, "combined request")
 
+    let agent = "com.crowdstrike.falcon.Agent"
+    let root = "/Library/SystemExtensions/01234567-89AB-CDEF-0123-456789ABCDEF"
+    let path = "\(root)/\(agent).systemextension/Contents/MacOS/\(agent)"
+    let sensor = DevicePosture.RunningProcess(pid: 7, name: agent, path: path)
     let running = [
-        DevicePosture.RunningProcess(pid: 7, name: "com.example.sentry.Agent", path: "/opt/agent/com.example.sentry.Agent"),
-        DevicePosture.RunningProcess(pid: 9, name: "SENTRYGUN", path: "/bin/SENTRYGUN"),
-        DevicePosture.RunningProcess(pid: 12, name: "Sentry Notifications", path: "/Applications/Sentry.app/Notify"),
-        DevicePosture.RunningProcess(pid: 15, name: "sentryd", path: "")
+        DevicePosture.RunningProcess(pid: 1, name: "Falcon Notes", path: "/Users/private/Falcon Notes"),
+        DevicePosture.RunningProcess(pid: 2, name: agent, path: "/Users/private/" + agent),
+        DevicePosture.RunningProcess(pid: 3, name: agent, path: ""),
+        DevicePosture.RunningProcess(pid: 4, name: agent, path: root + "/" + agent),
+        DevicePosture.RunningProcess(pid: 5, name: "falcon-helper", path: path),
+        sensor
     ]
-    func antivirus(_ options: String, _ list: [DevicePosture.RunningProcess]? = running) -> Data? {
-        DevicePosture.response(to: request(#""antivirus":\#(options)"#), at: now, in: zone) { list }
+    func antivirus(_ options: String, _ list: [DevicePosture.RunningProcess]? = running,
+                   verify: (Int32) -> Bool = { $0 == 7 }) -> Data? {
+        DevicePosture.response(to: request(#""antivirus":\#(options)"#), at: now, in: zone, verify: verify) { list }
     }
     func found(_ result: Data?) throws -> [[String: String]]? {
         let message = try JSONSerialization.jsonObject(with: result ?? Data()) as? [String: Any]
@@ -43,33 +50,37 @@ func testDevicePosture() throws {
         check(av?.count == 1, "only the process list")
         return av?["processes"] as? [[String: String]]
     }
-    let matches = try found(antivirus(#"{"process_contains":["sentry","Sentry"],"process_max":10}"#))
-    check(matches == [
-        ["name": "com.example.sentry.Agent", "path": "/opt/agent/com.example.sentry.Agent", "status": "ON"],
-        ["name": "Sentry Notifications", "path": "/Applications/Sentry.app/Notify", "status": "ON"],
-        ["name": "sentryd", "path": "", "status": "ON"]
-    ], "case-sensitive name matches, each process once")
-    check(try found(antivirus(#"{"process_contains":["sentry","Sentry"],"process_max":2}"#))?.count == 2, "honor process_max")
-    check(try found(antivirus(#"{"process_contains":["Norton"],"process_max":5}"#)) == [], "report no matching process")
-    let mixed = DevicePosture.response(to: request(#""client_info":true,"antivirus":{"process_contains":["sentryd"],"process_max":1}"#),
-                                       at: now, in: zone) { running }
+    let valid = #"{"process_contains":["crowdstrike","falcon"],"process_max":10}"#
+    let matches = try found(antivirus(valid))
+    check(matches == [["name": agent, "path": path, "status": "ON"]], "only disclose the verified sensor once")
+    let gateway = #"{"process_contains":["falcon","Falcon"],"process_max":10}"#
+    check(try found(antivirus(gateway)) == matches, "CloudConnexa's Falcon filters return only the signed sensor")
+    check(try found(antivirus(valid, [])) == [], "no matching sensor")
+    check(antivirus(valid, nil) == nil, "decline when processes cannot be listed")
+    check(antivirus(valid, verify: { _ in false }) == nil, "decline an unverified sensor")
+    let two = [sensor, DevicePosture.RunningProcess(pid: 12, name: agent, path: path)]
+    check(try found(antivirus(#"{"process_contains":["falcon"],"process_max":1}"#, two, verify: { _ in true }))?.count == 1,
+          "honor process_max")
+    let mixed = DevicePosture.response(to: request(#""client_info":true,"antivirus":\#(valid)"#),
+                                       at: now, in: zone, verify: { $0 == 7 }) { running }
     let mixedReply = (try JSONSerialization.jsonObject(with: mixed ?? Data()) as? [String: Any])?["dpc_response"] as? [String: Any]
     check(mixedReply?.count == 5 && mixedReply?["client_info"] != nil && mixedReply?["antivirus"] != nil, "antivirus with other checks")
-    check(antivirus(#"{"process_contains":["sentry"],"process_max":5}"#, nil) == nil, "decline when processes cannot be listed")
-    for options in [#"{"process_contains":["sentry"],"process_max":0}"#, #"{"process_contains":["sentry"],"process_max":51}"#,
-                    #"{"process_contains":["sentry"],"process_max":1.5}"#, #"{"process_contains":["sentry"],"process_max":"5"}"#,
-                    #"{"process_contains":["sentry"],"process_max":true}"#, #"{"process_contains":[],"process_max":5}"#,
-                    #"{"process_contains":[""],"process_max":5}"#, #"{"process_contains":"sentry","process_max":5}"#,
-                    #"{"process_contains":[1],"process_max":5}"#, #"{"process_max":5}"#, #"{"process_contains":["sentry"]}"#,
-                    #"{"process_contains":["sentry"],"process_max":5,"extra":1}"#, "true", "{}"] {
+    for terms in [#""a""#, #"".""#, #""Chrome""#, #""falcon","Safari""#, #""com.""#, #""falcon ""#] {
+        let query = request(#""client_info":true,"antivirus":{"process_contains":[\#(terms)],"process_max":50}"#)
+        let refused = DevicePosture.response(to: query, at: now, in: zone,
+                                             processes: { fatalError("Unapproved process search") })
+        check(refused == nil, "reject unrestricted terms before process lookup, with no partial reply")
+    }
+    for options in [#"{"process_contains":["falcon"],"process_max":0}"#, #"{"process_contains":["falcon"],"process_max":51}"#,
+                    #"{"process_contains":["falcon"],"process_max":1.5}"#, #"{"process_contains":["falcon"],"process_max":"5"}"#,
+                    #"{"process_contains":["falcon"],"process_max":true}"#, #"{"process_contains":[],"process_max":5}"#,
+                    #"{"process_contains":[""],"process_max":5}"#, #"{"process_contains":"falcon","process_max":5}"#,
+                    #"{"process_contains":[1],"process_max":5}"#, #"{"process_max":5}"#, #"{"process_contains":["falcon"]}"#,
+                    #"{"process_contains":["falcon"],"process_max":5,"extra":1}"#, "true", "{}"] {
         check(antivirus(options) == nil, "decline malformed antivirus request " + options)
     }
     let live = DevicePosture.runningProcesses()
-    let me = getpid()
-    check(live?.contains { $0.pid == me && !$0.path.isEmpty && $0.name == ($0.path as NSString).lastPathComponent } == true,
-          "list this process by executable name")
-    check(live?.contains { $0.pid == 1 && $0.name == "launchd" } == true, "list other users' processes")
-    check(live.map { $0.map(\.pid) == $0.map(\.pid).sorted() } == true, "ordered by process ID")
+    check(live?.allSatisfy { $0.isSensorPath && $0.pid != getpid() } == true, "exclude unrelated processes from inventory")
     for invalid in [request(#""client_info":false"#), request(#""localtime":1"#),
                     request(#""client_info":"true""#), request(#""client_info":true,"unknown":true"#),
                     request(#""client_info":true,"unknown":{}"#), request(#""localtime":true,"timestamp":123"#),

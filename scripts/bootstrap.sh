@@ -24,9 +24,24 @@ fetch core OpenVPN/openvpn3 4f3bdef73245d4ee9e8216c5d65baccc9568f6ef 9bafb9c2728
 fetch asio chriskohlhoff/asio 147f7225a96d45a2807a64e443177f621844e51c 52f8247013481f01c01cd369abfae3905ddd56df7c0455c58d513476e0eef534
 
 prefix=$(brew --prefix)
-libs=("$prefix/opt/openssl@3/lib/libssl.a" "$prefix/opt/openssl@3/lib/libcrypto.a" "$prefix/opt/lz4/lib/liblz4.a")
+openssl="$prefix/opt/openssl@3"
+libs=("$openssl/lib/libssl.a" "$openssl/lib/libcrypto.a" "$prefix/opt/lz4/lib/liblz4.a")
 for lib in "${libs[@]}"; do test -f "$lib" || { echo "Missing $lib. Install openssl@3 and lz4."; exit 1; }; done
-flags=(-Os -DNDEBUG -mmacosx-version-min=26.0 -isystem core -isystem asio/asio/include -I"$prefix/opt/openssl@3/include" -I"$prefix/opt/lz4/include" -DASIO_STANDALONE -DUSE_ASIO -DUSE_TUN_BUILDER -DUSE_OPENSSL -DHAVE_LZ4)
+version=$(awk -F'"' '/^# *define OPENSSL_VERSION_STR / { print $2 }' "$openssl/include/openssl/opensslv.h")
+if [[ ! "$version" =~ ^3\.5\.([0-9]+)$ ]] || (( BASH_REMATCH[1] < 10 )); then
+    echo "QuietVPN requires OpenSSL 3.5 LTS (3.5.10 or later in 3.5.x). Found $version. Run brew upgrade openssl@3." >&2
+    exit 1
+fi
+
+# Homebrew can switch to an older-dated bottle. Compare the actual static
+# libraries on every build, including tests, instead of relying on timestamps.
+inputs=$(printf '%s\n' "$version" "$(uname -m)"
+         shasum -a 256 ../scripts/bootstrap.sh core/.revision asio/.revision "${libs[@]}")
+if [[ -f libOpenVPN.a && -f libOpenVPN.inputs && "$(cat libOpenVPN.inputs)" == "$inputs" ]]; then
+    exit 0
+fi
+echo "Building OpenVPN 3 with OpenSSL $version"
+flags=(-Os -DNDEBUG -mmacosx-version-min=26.0 -isystem core -isystem asio/asio/include -I"$openssl/include" -I"$prefix/opt/lz4/include" -DASIO_STANDALONE -DUSE_ASIO -DUSE_TUN_BUILDER -DUSE_OPENSSL -DHAVE_LZ4)
 # Observe validated inbound messages before Core trims AUTH_FAILED reasons or
 # discards unsupported ACC requests. Also require enough room for an ACC
 # header and payload before Core fragments a reply. Leave pinned sources intact.
@@ -52,4 +67,6 @@ xcrun clang++ -std=c++17 "${flags[@]}" -c core/openvpn/crypto/data_epoch.cpp -o 
 for src in xkey_helper xkey_provider; do
     xcrun clang "${flags[@]}" -c "core/openvpn/openssl/xkey/$src.c" -o "$src.o"
 done
-xcrun libtool -no_warning_for_no_symbols -static -o libOpenVPN.a ovpncli.o epoch.o xkey_helper.o xkey_provider.o "${libs[@]}"
+xcrun libtool -no_warning_for_no_symbols -static -o libOpenVPN.new.a ovpncli.o epoch.o xkey_helper.o xkey_provider.o "${libs[@]}"
+mv libOpenVPN.new.a libOpenVPN.a
+printf '%s\n' "$inputs" > libOpenVPN.inputs

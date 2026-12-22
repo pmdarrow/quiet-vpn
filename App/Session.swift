@@ -2,7 +2,7 @@ import Foundation
 
 final class Session {
     enum Event {
-        case connecting, connected, login(URL), finished(TunnelIssue)
+        case connecting, connected, login(Login), finished(TunnelIssue)
     }
     private let core = QVCore()
     private let worker = DispatchQueue(label: "QuietVPN.core", qos: .userInitiated)
@@ -44,13 +44,13 @@ final class Session {
                     }
                     switch name {
                     case "INFO" where !detail.isEmpty:
-                        guard let url = Login.url(from: detail) else {
-                            failure = .failed
+                        guard let login = Login(message: detail, profile: config) else {
+                            failure = .untrustedLogin
                             self.stop()
                             return
                         }
                         waiting = true
-                        self.send(.login(url))
+                        self.send(.login(login))
                     case "CONNECTED":
                         waiting = false
                         self.send(.connected)

@@ -2,7 +2,7 @@ import Foundation
 
 enum TunnelIssue: Int, Error {
     case login = 1, rejected, profile, network, dns, failed, helper, setup, busy, posture, deviceInfo, clientVersion
-    case postureRejected
+    case postureRejected, untrustedLogin
 
     static func rejection(_ detail: String) -> TunnelIssue? {
         switch detail {
@@ -16,6 +16,7 @@ enum TunnelIssue: Int, Error {
     var description: String {
         switch self {
         case .login: return "Sign in required"
+        case .untrustedLogin: return "Sign-in blocked: unexpected destination"
         case .rejected: return "Gateway rejected this VPN client"
         case .clientVersion: return "Gateway rejected the VPN client version"
         case .postureRejected: return "Gateway cited device posture when denying access"
@@ -32,8 +33,41 @@ enum TunnelIssue: Int, Error {
     }
 }
 
-// Only a verified VPN server can supply this URL. Never cache it on disk or log it.
-enum Login {
+// Bind every navigation in a sign-in attempt to the profile that started it.
+struct Login {
+    static let googleHost = "accounts.google.com"
+    let url: URL
+    private let tenant: String?
+
+    // CloudConnexa exports "user@example.com@tenant.openvpn.com [region]".
+    // Trust only the single tenant label from the local profile, never a wildcard
+    // or a tenant chosen by a redirect or by the gateway's sign-in URL.
+    private static func tenantHost(in profile: Data) -> String? {
+        let prefix = "# OVPN_FRIENDLY_PROFILE_NAME="
+        let lines = profile.split { $0 == 10 || $0 == 13 }
+        guard let line = lines.first(where: { $0.starts(with: prefix.utf8) }),
+              let name = String(bytes: line.dropFirst(prefix.utf8.count), encoding: .utf8),
+              let first = name.split(whereSeparator: \.isWhitespace).first,
+              let host = first.split(separator: "@", omittingEmptySubsequences: false).last?.lowercased()
+        else { return nil }
+        let suffix = ".openvpn.com"
+        guard host.hasSuffix(suffix) else { return nil }
+        let label = host.dropLast(suffix.count)
+        guard (1...63).contains(label.count), label.first != "-", label.last != "-",
+              label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
+        else { return nil }
+        return host
+    }
+
+    func trustedHost(_ url: URL?) -> String? {
+        guard let url, url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
+              url.user == nil, url.password == nil,
+              let host = url.host(percentEncoded: true)?.lowercased(),
+              host == tenant || host == "auth.openvpn.com" || host == "sso-backend.openvpn.com" ||
+                  host == Self.googleHost else { return nil }
+        return host
+    }
+
     // A complete address only, so partial typing such as "name@" is never remembered.
     static func email(_ value: String) -> String? {
         let email = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -45,7 +79,7 @@ enum Login {
         return email
     }
 
-    static func url(from message: String) -> URL? {
+    init?(message: String, profile: Data) {
         let raw: String
         if message.hasPrefix("WEB_AUTH:") {
             let parts = message.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
@@ -54,10 +88,10 @@ enum Login {
         } else if message.hasPrefix("OPEN_URL:") {
             raw = String(message.dropFirst(9))
         } else { return nil }
-        guard let url = URL(string: raw, encodingInvalidCharacters: false),
-              url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
-              url.user == nil, url.password == nil else { return nil }
-        return url
+        guard let url = URL(string: raw, encodingInvalidCharacters: false) else { return nil }
+        self.url = url
+        tenant = Self.tenantHost(in: profile)
+        guard trustedHost(url) != nil else { return nil }
     }
 }
 

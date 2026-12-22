@@ -10,10 +10,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     static let patience: TimeInterval = 12
     static let limit: TimeInterval = 60
 
-    // Called when the window appears, and when you close it to cancel the sign-in.
+    // A blocked destination cancels the VPN attempt just like closing the window.
     var onReveal: (() -> Void)?
-    var onHide: (() -> Void)?
+    var onCancel: ((TunnelIssue?) -> Void)?
 
+    private let login: Login
+    private var active = true
     private let webView: WKWebView
     private let window: NSWindow
     private var reveal: Timer?
@@ -28,19 +30,16 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         set { UserDefaults.standard.set(newValue, forKey: Self.accountKey) }
     }
 
-    override init() {
+    init(login: Login) {
+        self.login = login
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         // WKWebView is Safari's engine but leaves Safari's version out of its user agent.
         config.applicationNameForUserAgent = "Version/26.0 Safari/605.1.15"
-        // Note the account you choose or type on Google's pages.
-        let recorder = WKUserScript(source: Self.recordAccount, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
-        config.userContentController.addUserScript(recorder)
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 680), configuration: config)
         window = NSWindow(contentRect: webView.frame, styleMask: [.titled, .closable, .resizable],
                           backing: .buffered, defer: false)
         super.init()
-        window.title = "Sign in to VPN"
         // macOS may refuse to bring a menu bar app forward while you use another app, so float the
         // window above other apps and open it on the current desktop, even over full-screen apps.
         window.level = .floating
@@ -52,12 +51,13 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.navigationDelegate = self
         webView.uiDelegate = self
         // A weak wrapper avoids a retain cycle through the content controller.
-        webView.configuration.userContentController.add(WeakHandler(self), name: "account")
+        webView.configuration.userContentController.add(WeakHandler(self), contentWorld: .defaultClient, name: "account")
         // Log each page the sign-in passes through, including in-page route changes.
         trail = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
-            guard let url = webView.url, url.scheme != "about" else { return }
+            guard let self, self.active, let url = webView.url else { return }
+            guard login.trustedHost(url) != nil else { self.block(); return }
             log.notice("Sign-in page: \(Self.place(url), privacy: .public)")
-            self?.wait()
+            self.wait()
         }
     }
 
@@ -71,8 +71,8 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     var isVisible: Bool { window.isVisible }
 
     // Start a sign-in. Hidden attempts show the window if the page asks for input or takes too long.
-    func load(_ url: URL, visible: Bool) {
-        stopTimers()
+    func load(visible: Bool) {
+        guard active else { return }
         log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)", privacy: .public)")
         // Which CloudConnexa sign-in cookies exist, by name only, to tell an expired login from a partial one.
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
@@ -80,7 +80,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
                 .map { "\($0.domain) \($0.name)" }.sorted()
             log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "), privacy: .public)")
         }
-        webView.load(URLRequest(url: url))
+        webView.load(URLRequest(url: login.url))
         if visible || isVisible {
             show()
         } else {
@@ -110,15 +110,32 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     // The tunnel connected or the attempt ended. Leave the Google session for next time.
     func finish() {
+        guard active else { return }
+        active = false
+        trail = nil
         stopTimers()
         window.orderOut(nil)
         webView.stopLoading()
-        webView.loadHTMLString("", baseURL: nil)
+    }
+
+    private func block() {
+        guard active else { return }
+        log.error("Blocked unexpected sign-in destination")
+        finish()
+        onCancel?(.untrustedLogin)
+    }
+
+    private func displayHost(_ host: String) {
+        window.title = "Sign in to VPN — \(host)"
+        let width = NSWindow.minFrameWidth(withTitle: window.title, styleMask: window.styleMask)
+        window.contentMinSize = NSSize(width: max(440, width), height: 320)
     }
 
     private func show(_ reason: String = "a sign-in was already showing") {
         stopTimers()
-        guard !window.isVisible else { return }
+        guard active, !window.isVisible else { return }
+        guard let host = login.trustedHost(webView.url ?? login.url) else { block(); return }
+        displayHost(host)
         log.notice("Showing the sign-in window because \(reason, privacy: .public)")
         window.center()
         NSApp.activate()
@@ -130,8 +147,8 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     // Pick the remembered account from Google's list, or the only account listed. Report "needs"
     // when the page asks for an email, password, verification code or a different account.
-    private static let inspect = """
-    (account => {
+    static let inspect = """
+      if (location.origin !== 'https://\(Login.googleHost)') return 'waiting';
       const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
       const choices = [...document.querySelectorAll('[data-identifier]')].filter(visible);
       if (choices.length) {
@@ -146,12 +163,11 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         'input[autocomplete~=username], input[autocomplete~=current-password], ' +
         'input[autocomplete~="one-time-code"], [data-challengetype]';
       return [...document.querySelectorAll(fields)].some(visible) ? 'needs' : 'waiting';
-    })
     """
 
-    private static let recordAccount = """
+    static let recordAccount = """
     (() => {
-      if (location.hostname !== 'accounts.google.com') return;
+      if (location.origin !== 'https://\(Login.googleHost)') return;
       const send = value => value && window.webkit.messageHandlers.account.postMessage(String(value));
       document.addEventListener('click', e => {
         const choice = e.target.closest && e.target.closest('[data-identifier]');
@@ -169,23 +185,69 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     """
 
     private func check() {
-        guard !window.isVisible else { return stopTimers() }
-        let account = (self.account ?? "").lowercased()
-        let literal = String(decoding: (try? JSONSerialization.data(withJSONObject: [account])) ?? Data("[\"\"]".utf8), as: UTF8.self)
-        webView.evaluateJavaScript("\(Self.inspect)(\(literal)[0])") { [weak self] result, _ in
-            if result as? String == "needs" { self?.show("the page asks for input") }
+        guard active, watch != nil, login.trustedHost(webView.url) == Login.googleHost else { return }
+        // Check again inside the isolated script in case the document changed after this call.
+        webView.callAsyncJavaScript(Self.inspect, arguments: ["account": account ?? ""],
+                                    in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, self.active, self.watch != nil,
+                  self.login.trustedHost(self.webView.url) == Login.googleHost,
+                  case .success(let value) = result, value as? String == "needs" else { return }
+            self.show("the page asks for input")
         }
     }
 
+    // WebKit also asks about embedded frames, including empty documents.
+    // Reject their loads independently. A nil target is a pop-up.
+    enum Navigation { case allow, blockFrame, blockSignIn }
+
+    static func navigation(_ url: URL?, mainFrame: Bool?, login: Login) -> Navigation {
+        if login.trustedHost(url) != nil { return .allow }
+        return mainFrame == false ? .blockFrame : .blockSignIn
+    }
+
+    private func allow(_ url: URL?, mainFrame: Bool?) -> Bool {
+        guard active else { return false }
+        switch Self.navigation(url, mainFrame: mainFrame, login: login) {
+        case .allow: return true
+        case .blockFrame:
+            log.notice("Blocked embedded sign-in frame")
+        case .blockSignIn:
+            block()
+        }
+        return false
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(allow(action.request.url, mainFrame: action.targetFrame?.isMainFrame) ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        decisionHandler(allow(response.response.url, mainFrame: response.isForMainFrame) ? .allow : .cancel)
+    }
+
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        if let url = webView.url { log.notice("Sign-in redirect: \(Self.place(url), privacy: .public)") }
+        guard active, let url = webView.url, login.trustedHost(url) != nil else { block(); return }
+        log.notice("Sign-in redirect: \(Self.place(url), privacy: .public)")
+    }
+
+    // Keep the title tied to the document on screen while the next page loads.
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard active, let host = login.trustedHost(webView.url) else { block(); return }
+        displayHost(host)
+        if host == Login.googleHost {
+            webView.evaluateJavaScript(Self.recordAccount, in: nil, in: .defaultClient)
+        }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard active else { return }
         log.error("Sign-in page failed: \(error.localizedDescription, privacy: .public)")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard active else { return }
         log.error("Sign-in page failed to load: \(error.localizedDescription, privacy: .public)")
     }
 
@@ -194,7 +256,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.host == "accounts.google.com",
+        let origin = message.frameInfo.securityOrigin
+        guard active, message.webView === webView, message.frameInfo.isMainFrame,
+              origin.protocol == "https", origin.host == Login.googleHost, origin.port == 0 || origin.port == 443,
+              login.trustedHost(webView.url) == Login.googleHost,
               let value = message.body as? String else { return }
         guard let email = Login.email(value) else { return }
         account = email
@@ -203,17 +268,20 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // Keep pop-ups such as account pickers in the same view.
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = navigationAction.request.url {
-            log.notice("Sign-in pop-up kept in the window: \(Self.place(url), privacy: .public)")
-            webView.load(URLRequest(url: url))
+        guard active, let url = navigationAction.request.url, login.trustedHost(url) != nil else {
+            block()
+            return nil
         }
+        log.notice("Sign-in pop-up kept in the window: \(Self.place(url), privacy: .public)")
+        webView.load(navigationAction.request)
         return nil
     }
 
-    // Closing the window cancels the sign-in. The app disconnects through onHide.
+    // Closing the window cancels the sign-in.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
-        onHide?()
+        guard active else { return false }
+        finish()
+        onCancel?(nil)
         return false
     }
 }

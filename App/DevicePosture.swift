@@ -1,20 +1,51 @@
 import Darwin
 import Foundation
+import Security
 
 // Checks from OpenVPN 3 Linux's openvpninc.json v1 profile, plus the macOS antivirus process check
 // that OpenVPN Connect answers. Core handles ACC negotiation, encoding and fragmentation on the TLS channel.
 enum DevicePosture {
+    // The gateway may ask about the Falcon sensor. It cannot choose which
+    // programs we inspect, or turn a matching filename into proof of protection.
+    private static let agent = "com.crowdstrike.falcon.Agent"
+    private static let allowedTerms: Set<String> = [
+        "crowdstrike", "CrowdStrike", "falcon", "Falcon", "com.crowdstrike.falcon", agent
+    ]
+    private static let agentRequirement: SecRequirement? = {
+        let rule = """
+        anchor apple generic and identifier "\(agent)" and certificate leaf[subject.OU] = "X9E956P446"
+        """
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(rule as CFString, [], &requirement) == errSecSuccess else { return nil }
+        return requirement
+    }()
+
     struct RunningProcess: Equatable {
         let pid: Int32
         let name: String
         let path: String
+
+        var isSensorPath: Bool {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard name == agent, parts.count == 8, UUID(uuidString: String(parts[3])) != nil else { return false }
+            return path == "/Library/SystemExtensions/\(parts[3])/\(agent).systemextension/Contents/MacOS/\(agent)"
+        }
+    }
+
+    private static func signedByCrowdStrike(_ pid: Int32) -> Bool {
+        var code: SecCode?
+        let attributes = [kSecGuestAttributePid as String: pid] as CFDictionary
+        guard let agentRequirement,
+              SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else { return false }
+        return SecCodeCheckValidity(code, [], agentRequirement) == errSecSuccess
     }
 
     static func respond(_ request: Data) -> Data? {
-        response(to: request, at: Date(), in: .current, processes: runningProcesses)
+        response(to: request, at: Date(), in: .current)
     }
 
     static func response(to data: Data, at now: Date, in zone: TimeZone,
+                         verify: (Int32) -> Bool = signedByCrowdStrike,
                          processes: () -> [RunningProcess]? = runningProcesses) -> Data? {
         guard data.count <= 16_384,
               let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -26,12 +57,12 @@ enum DevicePosture {
 
         // Don't send a partial answer when a requested check isn't supported.
         var checks = Set<String>()
-        var antivirus: (terms: [String], limit: Int)?
+        var antivirusLimit: Int?
         for (name, value) in request {
             if ["ver", "correlation_id", "timestamp"].contains(name) { continue }
             if name == "antivirus" {
-                guard let options = antivirusOptions(value) else { return nil }
-                antivirus = options
+                guard let limit = sensorLimit(value) else { return nil }
+                antivirusLimit = limit
                 continue
             }
             guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return nil }
@@ -39,7 +70,7 @@ enum DevicePosture {
             guard name == "client_info" || name == "localtime" else { return nil }
             checks.insert(name)
         }
-        guard !checks.isEmpty || antivirus != nil else { return nil }
+        guard !checks.isEmpty || antivirusLimit != nil else { return nil }
 
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -62,29 +93,31 @@ enum DevicePosture {
             formatter.dateFormat = "Z"
             reply["localtime"] = ["date": date, "time": time, "zone": formatter.string(from: now)]
         }
-        if let antivirus {
+        if let antivirusLimit {
             // Fail rather than claim that nothing is running when the process list is unavailable.
             guard let running = processes() else { return nil }
-            let found = running.filter { process in antivirus.terms.contains { process.name.contains($0) } }
-            reply["antivirus"] = ["processes": found.prefix(antivirus.limit).map {
+            let found = running.filter(\.isSensorPath)
+            guard found.allSatisfy({ verify($0.pid) }) else { return nil }
+            reply["antivirus"] = ["processes": found.prefix(antivirusLimit).map {
                 ["name": $0.name, "path": $0.path, "status": "ON"]
             }]
         }
         return try? JSONSerialization.data(withJSONObject: ["dpc_response": reply])
     }
 
-    // OpenVPN Connect's request schema: process_contains is a list of names, process_max is 1 to 50.
-    private static func antivirusOptions(_ value: Any) -> (terms: [String], limit: Int)? {
+    // Resolve the request against a fixed name before reading the process list.
+    // Never use a string from the gateway to search the Mac.
+    private static func sensorLimit(_ value: Any) -> Int? {
         guard let options = value as? [String: Any], options.count == 2,
               let terms = options["process_contains"] as? [String], (1...32).contains(terms.count),
-              terms.allSatisfy({ (1...256).contains($0.utf8.count) }),
+              terms.allSatisfy(allowedTerms.contains), terms.contains(where: { agent.contains($0) }),
               let max = options["process_max"] as? NSNumber, CFGetTypeID(max) == CFNumberGetTypeID(),
               !CFNumberIsFloatType(max), (1...50).contains(max.intValue) else { return nil }
-        return (terms, max.intValue)
+        return max.intValue
     }
 
-    // Every process on this Mac, ordered by process ID. Names come from the executable path,
-    // because the kernel's short name is cut off at 16 characters.
+    // The kernel truncates command names. Only resolve paths for possible
+    // sensor processes, independently of the gateway's requested search terms.
     static func runningProcesses() -> [RunningProcess]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0
@@ -99,15 +132,20 @@ enum DevicePosture {
         }
         guard !list.isEmpty else { return nil }
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        return list.prefix(size / MemoryLayout<kinfo_proc>.stride).compactMap { info -> RunningProcess? in
+        var sensors = [RunningProcess]()
+        let command = String(agent.prefix(Int(MAXCOMLEN)))
+        for info in list.prefix(size / MemoryLayout<kinfo_proc>.stride) {
             let pid = info.kp_proc.p_pid
-            guard pid > 0 else { return nil }
-            let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-            let path = length > 0 ? String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self) : ""
-            let name = path.isEmpty ? withUnsafeBytes(of: info.kp_proc.p_comm) {
+            let shortName = withUnsafeBytes(of: info.kp_proc.p_comm) {
                 String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
-            } : (path as NSString).lastPathComponent
-            return name.isEmpty ? nil : RunningProcess(pid: pid, name: name, path: path)
-        }.sorted { $0.pid < $1.pid }
+            }
+            guard pid > 0, shortName == command else { continue }
+            let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+            guard length > 0 else { return nil }
+            let path = String(cString: buffer)
+            let process = RunningProcess(pid: pid, name: (path as NSString).lastPathComponent, path: path)
+            if process.isSensorPath { sensors.append(process) }
+        }
+        return sensors.sorted { $0.pid < $1.pid }
     }
 }

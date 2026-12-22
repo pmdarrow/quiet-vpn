@@ -88,13 +88,7 @@ reject("MTU below IPv6 minimum") { $0.mtu = 1279 }
 reject("too many routes") { $0.routes = Array(repeating: "10.0.0.0/8", count: 257) }
 check((try? NetworkPlan(data: Data(count: 65537))) == nil, "reject oversized payload")
 check(Service.requirement(hash: "bogus") == nil, "reject invalid code hash")
-let url = "https://vpn.example.test/sign-in?nonce=123%20example"
-for prefix in ["WEB_AUTH::", "WEB_AUTH:external:", "OPEN_URL:"] {
-    check(Login.url(from: prefix + url)?.absoluteString == url, "auth URL roundtrip")
-}
-for bad in ["WEB_AUTH::file:///etc/hosts", "WEB_AUTH::http://example.org", "WEB_AUTH::javascript:alert(1)", "OPEN_URL:https://user@vpn.example", "WEB_AUTH:"] {
-    check(Login.url(from: bad) == nil, "reject unsafe login")
-}
+testSignIn()
 var retry = Reconnect()
 check((0..<8).map { _ in retry.nextDelay() } == [2, 4, 8, 16, 32, 60, 60, 60], "bounded backoff")
 retry.reset()

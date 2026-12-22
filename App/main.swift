@@ -10,7 +10,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hasProfile = false
     private var enabled = true
     private var message = "No profile chosen"
-    private var loginURL: URL?
+    private var signInWindow: SignInWindow?
+    private var stopIssue: TunnelIssue?
     private var retry: Timer?
     private var backoff = Reconnect()
     // Sign-in attempts since the last connection; expired sessions get a few fresh tries.
@@ -23,16 +24,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var connected = false
     private var connectedSince: Date?
     private var clock: Timer?
-    private let signInWindow = SignInWindow()
     private let domainsWindow = DomainsWindow()
     private var animation: Timer?
     private var phase: CGFloat = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.applicationIconImage = Icon.application
-        signInWindow.onReveal = { [weak self] in self?.show("Waiting for sign-in", busy: true) }
-        // Closing the sign-in window cancels the connection, like Disconnect.
-        signInWindow.onHide = { [weak self] in self?.disconnect() }
         domainsWindow.onSave = { [weak self] in self?.saveDomains($0) }
         item.menu = menu
         menu.delegate = self
@@ -75,7 +72,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if retry != nil { start() }
         // Also cut short Core's wait between attempts when a network appears mid-reconnect,
         // but leave a sign-in in progress alone.
-        else if session != nil && loginURL == nil {
+        else if session != nil && signInWindow == nil {
             log.notice("Network changed; reconnecting now")
             session?.reconnect()
         }
@@ -191,20 +188,28 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func clearRetry() {
         retry?.invalidate()
         retry = nil
-        loginURL = nil
-        signInWindow.finish()
+        finishSignIn()
+    }
+
+    private func finishSignIn() {
+        signInWindow?.finish()
+        signInWindow = nil
     }
 
     private func observe(_ current: Session, _ event: Session.Event) {
         guard session === current else { return }
         if case .finished(let issue) = event {
             log.notice("Session ended: \(String(describing: issue), privacy: .public)")
-            signInWindow.finish()
+            finishSignIn()
             connected = false
             session = nil
-            loginURL = nil
             let restarting = stopping
             stopping = false
+            if let issue = stopIssue {
+                stopIssue = nil
+                problem(issue.description)
+                return
+            }
             guard enabled else { show("Disconnected"); return }
             if restarting { start() }
             // The helper can be slow to start right after login, so keep trying it too.
@@ -219,23 +224,29 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !stopping else { return }
         switch event {
         case .connected:
-            signInWindow.finish()
+            finishSignIn()
             connected = true
-            loginURL = nil
             backoff.reset()
             logins = 0
             show("Connected", connected: true)
         case .connecting:
             connected = false
-            loginURL = nil
+            finishSignIn()
             show("Reconnecting…", busy: true)
-        case .login(let url):
+        case .login(let login):
             connected = false
-            loginURL = url
-            // Sign-in runs hidden and shows the window only if the page needs you.
-            let visible = signInWindow.isVisible
+            // Each attempt gets a fresh view. Only the WebKit cookie store persists.
+            let visible = signInWindow?.isVisible == true
+            finishSignIn()
+            let window = SignInWindow(login: login)
+            signInWindow = window
+            window.onReveal = { [weak self] in self?.show("Waiting for sign-in", busy: true) }
+            window.onCancel = { [weak self] issue in
+                self?.stopIssue = issue
+                self?.disconnect()
+            }
             show(visible ? "Waiting for sign-in" : "Signing in…", busy: true)
-            signInWindow.load(url, visible: visible)
+            window.load(visible: visible)
         case .finished: break
         }
     }
