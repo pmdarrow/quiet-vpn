@@ -11,6 +11,8 @@
 #import <os/log.h>
 #import "Core.h"
 
+extern "C" void OPENSSL_thread_stop(void);
+
 // Called by the receive hook in scripts/bootstrap.sh after Core validates UTF-8
 // and rejects control characters. Keep the general Core logger disabled.
 void quietvpn_log_gateway_message(const std::string &msg) noexcept {
@@ -28,6 +30,13 @@ void quietvpn_log_gateway_message(const std::string &msg) noexcept {
 
 namespace {
 namespace api = openvpn::ClientAPI;
+
+// OpenSSL keeps data for each thread that uses a session's context, and cleans it up when the thread
+// exits. The session is usually freed first, on the main thread, so clean up before leaving the thread.
+struct ThreadCleanup {
+    ~ThreadCleanup() { OPENSSL_thread_stop(); }
+};
+
 NSString *str(const std::string &s) {
     return [NSString stringWithUTF8String:s.c_str()] ?: @"";
 }
@@ -249,6 +258,7 @@ public:
 - (void)run:(NSData *)data shareDeviceInfo:(BOOL)shareDeviceInfo connectIdentity:(BOOL)connectIdentity
     posture:(QVPostureResponder)posture
       event:(QVEvent)event establish:(QVEstablish)establish {
+    ThreadCleanup cleanup;
     try {
         _client->posture = [posture copy];
         _client->report = [event copy];
