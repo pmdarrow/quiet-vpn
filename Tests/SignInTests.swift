@@ -1,5 +1,43 @@
 import Foundation
+import AppKit
 import JavaScriptCore
+import WebKit
+
+// A page that never finishes, as CloudConnexa's sometimes doesn't, must be reloaded exactly once.
+func testStalledSignIn() {
+    let profile = Data("# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@my-team.openvpn.com".utf8)
+    // Run the cases side by side, since each has to outlast the stall time.
+    final class Case {
+        let label: String, expected: Int
+        var window: SignInWindow!, count = 0
+        init(_ label: String, _ start: String, _ profile: Data, expected: Int, moveTo next: String? = nil) {
+            self.label = label
+            self.expected = expected
+            let login = Login(message: "OPEN_URL:" + start, profile: profile)!
+            window = SignInWindow(login: login, store: .nonPersistent(), stall: 0.3) { [unowned self] view, url in
+                count += 1
+                // Simulated pages keep the real address without using the network.
+                let move = next.map { "<script>setTimeout(() => history.replaceState(null, '', '\($0)'), 50)</script>" } ?? ""
+                view.loadSimulatedRequest(URLRequest(url: url), responseHTML: "<p>Loading</p>" + move)
+            }
+            window.load(visible: false)
+        }
+    }
+    let page = "https://my-team.openvpn.com/connect?s=1"
+    let connected = Case("don't reload once connected", page, profile, expected: 1)
+    let cases = [connected,
+                 Case("reload a stalled connect page once", page, profile, expected: 2),
+                 Case("don't reload after moving on", page, profile, expected: 1, moveTo: "/other"),
+                 Case("never reload another site", "https://auth.openvpn.com/connect", profile, expected: 1)]
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    connected.window.finish()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 3))
+    for item in cases {
+        check(item.count == item.expected, item.label)
+        check(!item.window.isVisible, "a reload keeps the sign-in hidden")
+        item.window.finish()
+    }
+}
 
 func testSignIn() {
     let profile = Data("client\r\n# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@My-Team.openvpn.com [Region (City)]\r\n".utf8)
@@ -13,6 +51,11 @@ func testSignIn() {
         check(login.trustedHost(page) == host, "trust exact HTTPS origin \(host)")
     }
     check(login.trustedHost(nil) == nil, "reject missing destination")
+    for (raw, expected) in [("https://my-team.openvpn.com/connect?fromSso=true", true), ("https://my-team.openvpn.com/", false),
+                            ("https://auth.openvpn.com/connect", false), ("https://other.openvpn.com/connect", false),
+                            ("http://my-team.openvpn.com/connect", false)] {
+        check(login.isConnectPage(URL(string: raw)) == expected, "recognize the connect page: \(raw)")
+    }
     for target in [true, false, nil] as [Bool?] {
         check(SignInWindow.navigation(login.url, mainFrame: target, login: login) == .allow,
               "trusted sign-in navigation")

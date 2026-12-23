@@ -9,6 +9,9 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // restarts the wait, so a slow network doesn't bring up the window, up to a limit for the whole attempt.
     static let patience: TimeInterval = 12
     static let limit: TimeInterval = 60
+    // CloudConnexa's last page reads its new login cookie only once, sometimes before WebKit has updated
+    // it, and then waits forever. It normally connects within a second or two, so reload it once if it doesn't.
+    static let stall: TimeInterval = 4
 
     // A blocked destination cancels the VPN attempt just like closing the window.
     var onReveal: (() -> Void)?
@@ -22,6 +25,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private var started = Date()
     private var watch: Timer?
     private var trail: NSKeyValueObservation?
+    private let stall: TimeInterval
+    private let open: (WKWebView, URL) -> Void
+    private var stalled: Timer?
+    private var reloaded = false
 
     // The Google account you signed in with. Later sign-ins choose it from Google's account list.
     private static let accountKey = "signInAccount"
@@ -30,10 +37,14 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         set { UserDefaults.standard.set(newValue, forKey: Self.accountKey) }
     }
 
-    init(login: Login) {
+    // Tests replace the cookie store, the stall time and how a page is opened.
+    init(login: Login, store: WKWebsiteDataStore = .default(), stall: TimeInterval = SignInWindow.stall,
+         open: @escaping (WKWebView, URL) -> Void = { $0.load(URLRequest(url: $1)) }) {
         self.login = login
+        self.stall = stall
+        self.open = open
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = store
         // WKWebView is Safari's engine but leaves Safari's version out of its user agent.
         config.applicationNameForUserAgent = "Version/26.0 Safari/605.1.15"
         webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 680), configuration: config)
@@ -57,6 +68,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
             guard let self, self.active, let url = webView.url else { return }
             guard login.trustedHost(url) != nil else { self.block(url); return }
             log.notice("Sign-in page: \(Self.place(url))")
+            self.stalled?.invalidate()
             self.wait()
         }
     }
@@ -80,7 +92,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
                 .map { "\($0.domain) \($0.name)" }.sorted()
             log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "))")
         }
-        webView.load(URLRequest(url: login.url))
+        open(webView, login.url)
         if visible || isVisible {
             show()
         } else {
@@ -101,6 +113,19 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         }
     }
 
+    // The connect page has loaded. If the VPN hasn't connected soon after, open the sign-in link again.
+    private func watchForStall() {
+        stalled?.invalidate()
+        guard active, !reloaded, login.isConnectPage(webView.url) else { return }
+        stalled = Timer.scheduledTimer(withTimeInterval: stall, repeats: false) { [weak self] _ in
+            guard let self, self.active, !self.reloaded, self.login.isConnectPage(self.webView.url) else { return }
+            self.reloaded = true
+            log.notice("The sign-in finished but the VPN didn't connect; reloading the page once")
+            self.open(self.webView, self.login.url)
+            self.wait()
+        }
+    }
+
     private func stopTimers() {
         reveal?.invalidate()
         reveal = nil
@@ -113,6 +138,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         guard active else { return }
         active = false
         trail = nil
+        stalled?.invalidate()
         stopTimers()
         window.orderOut(nil)
         webView.stopLoading()
@@ -253,6 +279,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if watch != nil { check() }
+        watchForStall()
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {

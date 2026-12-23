@@ -68,6 +68,11 @@ struct Login {
         return host
     }
 
+    // The organization's own page that tells the gateway you have signed in.
+    func isConnectPage(_ url: URL?) -> Bool {
+        trustedHost(url) != nil && trustedHost(url) == tenant && url?.path == "/connect"
+    }
+
     // A complete address only, so partial typing such as "name@" is never remembered.
     static func email(_ value: String) -> String? {
         let email = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
