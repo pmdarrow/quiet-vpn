@@ -29,6 +29,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var phase: CGFloat = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let info = Bundle.main.infoDictionary
+        log.notice("QuietVPN \(info?["CFBundleShortVersionString"] ?? "?") (\(info?["CFBundleVersion"] ?? "?")) started")
         NSApp.applicationIconImage = Icon.application
         domainsWindow.onSave = { [weak self] in self?.saveDomains($0) }
         item.menu = menu
@@ -64,10 +66,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         transport = next
         guard pathKnown else {
             pathKnown = true
-            log.notice("Network at launch: \(next ?? "none", privacy: .public)")
+            log.notice("Network at launch: \(next ?? "none")")
             return
         }
-        if next != previous { log.notice("Network: \(previous ?? "none", privacy: .public) → \(next ?? "none", privacy: .public)") }
+        if next != previous { log.notice("Network: \(previous ?? "none") → \(next ?? "none")") }
         guard enabled, !asleep, !stopping, let next, next != previous else { return }
         if retry != nil { start() }
         // Also cut short Core's wait between attempts when a network appears mid-reconnect,
@@ -94,7 +96,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // One shape for every state: filled only while connected, outlined otherwise.
     // Busy states animate the wave until the next status replaces them.
     private func show(_ text: String, connected: Bool = false, busy: Bool = false) {
-        if text != message { log.notice("Status: \(text, privacy: .public)") }
+        if text != message { log.notice("Status: \(text)") }
         message = text
         item.button?.toolTip = "QuietVPN — " + text
         item.button?.image = Icon.menuBar(connected: connected, description: text)
@@ -199,7 +201,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func observe(_ current: Session, _ event: Session.Event) {
         guard session === current else { return }
         if case .finished(let issue) = event {
-            log.notice("Session ended: \(String(describing: issue), privacy: .public)")
+            log.notice("Session ended: \(String(describing: issue))")
             finishSignIn()
             connected = false
             session = nil

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Remove QuietVPN: the app in /Applications, its login item, the helper and its settings.
+# Remove QuietVPN: the app in /Applications, its login item, the helper, its settings and its log.
 # The Google sign-in cookies are kept; see the README to remove them.
 cd "$(dirname "$0")/.."
 source scripts/common.sh
@@ -15,4 +15,5 @@ if [[ -e "$target" ]]; then
     as_needed rm -rf "$target"
 fi
 defaults delete "$id" 2>/dev/null || true
-echo "Removed QuietVPN and its settings. The Google session is unchanged."
+rm -f "$HOME/Library/Logs/QuietVPN.log" "$HOME/Library/Logs/QuietVPN.old.log"
+echo "Removed QuietVPN, its settings and its log. The Google session is unchanged."

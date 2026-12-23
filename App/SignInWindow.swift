@@ -55,8 +55,8 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         // Log each page the sign-in passes through, including in-page route changes.
         trail = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
             guard let self, self.active, let url = webView.url else { return }
-            guard login.trustedHost(url) != nil else { self.block(); return }
-            log.notice("Sign-in page: \(Self.place(url), privacy: .public)")
+            guard login.trustedHost(url) != nil else { self.block(url); return }
+            log.notice("Sign-in page: \(Self.place(url))")
             self.wait()
         }
     }
@@ -73,12 +73,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // Start a sign-in. Hidden attempts show the window if the page asks for input or takes too long.
     func load(visible: Bool) {
         guard active else { return }
-        log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)", privacy: .public)")
+        log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)")")
         // Which CloudConnexa sign-in cookies exist, by name only, to tell an expired login from a partial one.
         webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             let names = cookies.filter { $0.domain.hasSuffix("openvpn.com") && $0.name.hasSuffix("_token") }
                 .map { "\($0.domain) \($0.name)" }.sorted()
-            log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "), privacy: .public)")
+            log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "))")
         }
         webView.load(URLRequest(url: login.url))
         if visible || isVisible {
@@ -118,9 +118,9 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.stopLoading()
     }
 
-    private func block() {
+    private func block(_ url: URL?) {
         guard active else { return }
-        log.error("Blocked unexpected sign-in destination")
+        log.error("Blocked unexpected sign-in destination: \(Login.site(url))")
         finish()
         onCancel?(.untrustedLogin)
     }
@@ -134,9 +134,9 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private func show(_ reason: String = "a sign-in was already showing") {
         stopTimers()
         guard active, !window.isVisible else { return }
-        guard let host = login.trustedHost(webView.url ?? login.url) else { block(); return }
+        guard let host = login.trustedHost(webView.url ?? login.url) else { block(webView.url); return }
         displayHost(host)
-        log.notice("Showing the sign-in window because \(reason, privacy: .public)")
+        log.notice("Showing the sign-in window because \(reason)")
         window.center()
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -210,9 +210,9 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         switch Self.navigation(url, mainFrame: mainFrame, login: login) {
         case .allow: return true
         case .blockFrame:
-            log.notice("Blocked embedded sign-in frame")
+            log.notice("Blocked embedded sign-in frame: \(Login.site(url))")
         case .blockSignIn:
-            block()
+            block(url)
         }
         return false
     }
@@ -228,13 +228,13 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        guard active, let url = webView.url, login.trustedHost(url) != nil else { block(); return }
-        log.notice("Sign-in redirect: \(Self.place(url), privacy: .public)")
+        guard active, let url = webView.url, login.trustedHost(url) != nil else { block(webView.url); return }
+        log.notice("Sign-in redirect: \(Self.place(url))")
     }
 
     // Keep the title tied to the document on screen while the next page loads.
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard active, let host = login.trustedHost(webView.url) else { block(); return }
+        guard active, let host = login.trustedHost(webView.url) else { block(webView.url); return }
         displayHost(host)
         if host == Login.googleHost {
             webView.evaluateJavaScript(Self.recordAccount, in: nil, in: .defaultClient)
@@ -243,12 +243,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard active else { return }
-        log.error("Sign-in page failed: \(error.localizedDescription, privacy: .public)")
+        log.error("Sign-in page failed: \(error.localizedDescription)")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard active else { return }
-        log.error("Sign-in page failed to load: \(error.localizedDescription, privacy: .public)")
+        log.error("Sign-in page failed to load: \(error.localizedDescription)")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -269,10 +269,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard active, let url = navigationAction.request.url, login.trustedHost(url) != nil else {
-            block()
+            block(navigationAction.request.url)
             return nil
         }
-        log.notice("Sign-in pop-up kept in the window: \(Self.place(url), privacy: .public)")
+        log.notice("Sign-in pop-up kept in the window: \(Self.place(url))")
         webView.load(navigationAction.request)
         return nil
     }

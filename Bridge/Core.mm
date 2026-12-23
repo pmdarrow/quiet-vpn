@@ -143,13 +143,12 @@ public:
     void log(const api::LogInfo &info) override {
         static const char *reasons[] = {"Server poll timeout", "Session invalidated:", "Transport Error:",
                                         "Client terminated,"};
-        static os_log_t core = os_log_create("me.pmdarrow.QuietVPN", "core");
         const std::string &text = info.text;
         for (const char *reason : reasons) {
             if (text.rfind(reason, 0) != 0) continue;
             std::string line = text.substr(0, 160);
             while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-            os_log(core, "%{public}s", line.c_str());
+            @autoreleasepool { if (report) report(@"LOG", str(line), NO); }
             return;
         }
     }

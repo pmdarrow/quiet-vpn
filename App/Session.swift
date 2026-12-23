@@ -29,22 +29,24 @@ final class Session {
                 core.run(config, shareDeviceInfo: true, connectIdentity: true,
                          posture: DevicePosture.respond, event: { [weak self, weak link] name, detail, fatal in
                     guard let self else { return }
+                    if name == "LOG" { log.notice("OpenVPN: \(detail)"); return }
                     if retrying && name == "RECONNECTING" && !fatal { attempts += 1 }
                     else if !(retrying && cycle.contains(name) && !fatal) {
                         if attempts > 0 { log.notice("Gateway event: \(attempts) more reconnect attempts") }
                         retrying = name == "RECONNECTING"
                         attempts = 0
-                        log.notice("Gateway event: \(name, privacy: .public)\(fatal ? " (fatal)" : "", privacy: .public)")
+                        log.notice("Gateway event: \(name)\(fatal ? " (fatal)" : "")")
                     }
                     if name == "TUN_RELEASE" { link?.releaseTunnel(); return }
                     guard failure == nil else { return }
                     if let issue = TunnelIssue.rejection(detail) {
-                        log.notice("Gateway rejected the client: \(detail, privacy: .public)")
+                        log.notice("Gateway rejected the client: \(detail)")
                         failure = issue; self.stop(); return
                     }
                     switch name {
                     case "INFO" where !detail.isEmpty:
                         guard let login = Login(message: detail, profile: config) else {
+                            log.error("Gateway sent a sign-in link for an unexpected site: \(Login.site(message: detail))")
                             failure = .untrustedLogin
                             self.stop()
                             return
@@ -77,14 +79,14 @@ final class Session {
                                               mtu: mtu, domains: domains)
                     do { return try link.establish(plan) }
                     catch {
-                        log.error("Tunnel setup failed: \(String(describing: error), privacy: .public)")
+                        log.error("Tunnel setup failed: \(String(describing: error))")
                         failure = (error as? TunnelIssue) ?? .failed
                         self?.stop()
                         return -1
                     }
                 })
             } catch {
-                log.error("Helper or setup error: \(String(describing: error), privacy: .public)")
+                log.error("Helper or setup error: \(String(describing: error))")
                 failure = (error as? TunnelIssue) ?? .helper
             }
             link.close()

@@ -45,7 +45,7 @@ scripts/test.sh                  # offline tests
 scripts/uninstall.sh
 ```
 
-This removes the app, its login item, the helper and its settings. To also clear the saved Google session, delete `~/Library/WebKit/me.pmdarrow.QuietVPN` and `~/Library/HTTPStorages/me.pmdarrow.QuietVPN*`.
+This removes the app, its login item, the helper, its settings and its log. To also clear the saved Google session, delete `~/Library/WebKit/me.pmdarrow.QuietVPN` and `~/Library/HTTPStorages/me.pmdarrow.QuietVPN*`.
 
 ## How it works
 
@@ -64,8 +64,10 @@ If QuietVPN reports “Sign-in blocked: unexpected destination”, it stopped th
 To see what QuietVPN did and why it disconnected:
 
 ```sh
-log show --last 1d --predicate 'subsystem == "me.pmdarrow.QuietVPN"'
+tail -n 100 ~/Library/Logs/QuietVPN.log
 ```
+
+The log names any sign-in site QuietVPN blocks. It never holds sign-in links, passwords or account names, and older entries move to `QuietVPN.old.log`, up to 1 MB each.
 
 To see why a gateway rejects the connection without changing any network settings:
 

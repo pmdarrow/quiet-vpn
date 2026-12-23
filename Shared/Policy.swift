@@ -79,7 +79,7 @@ struct Login {
         return email
     }
 
-    init?(message: String, profile: Data) {
+    private static func link(in message: String) -> URL? {
         let raw: String
         if message.hasPrefix("WEB_AUTH:") {
             let parts = message.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
@@ -88,7 +88,21 @@ struct Login {
         } else if message.hasPrefix("OPEN_URL:") {
             raw = String(message.dropFirst(9))
         } else { return nil }
-        guard let url = URL(string: raw, encodingInvalidCharacters: false) else { return nil }
+        return URL(string: raw, encodingInvalidCharacters: false)
+    }
+
+    // Scheme, host and any port, for the log. Never the path, parameters or credentials.
+    static func site(_ url: URL?) -> String {
+        guard let url else { return "none" }
+        let scheme = url.scheme?.lowercased() ?? "?"
+        guard let host = url.host(percentEncoded: true), !host.isEmpty else { return scheme + ":" }
+        return "\(scheme)://\(host.lowercased())" + (url.port.map { ":\($0)" } ?? "")
+    }
+
+    static func site(message: String) -> String { site(link(in: message)) }
+
+    init?(message: String, profile: Data) {
+        guard let url = Self.link(in: message) else { return nil }
         self.url = url
         tenant = Self.tenantHost(in: profile)
         guard trustedHost(url) != nil else { return nil }
