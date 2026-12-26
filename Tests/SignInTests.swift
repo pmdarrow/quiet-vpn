@@ -39,6 +39,56 @@ func testStalledSignIn() {
     }
 }
 
+// Google's "Verify it's you" page: press its only button for the remembered account, and nothing else.
+func testConfirmAccount() {
+    let email = "<div>user@example.com</div>", next = "<button onclick='count()'>Next</button>"
+    let path = "https://accounts.google.com/v3/signin/confirmidentifier?x=1"
+    // label, address, page, remembered account, first answer, clicks
+    let cases: [(String, String, String, String, String, Int)] = [
+        ("continue with the remembered account", path, email + next, "user@example.com", "continued", 1),
+        ("leave another account alone", path, email + next, "other@example.com", "waiting", 0),
+        ("leave a longer address alone", path, "<div>not-user@example.com</div>" + next, "user@example.com", "waiting", 0),
+        ("leave the page alone without a remembered account", path, email + next, "", "waiting", 0),
+        ("ask for a password", path, email + "<input type=password>" + next, "user@example.com", "needs", 0),
+        ("ask for a code", path, email + "<input type=tel>" + next, "user@example.com", "needs", 0),
+        ("don't choose between buttons", path, email + next + next, "user@example.com", "waiting", 0),
+        ("ignore a disabled button", path, email + "<button disabled>Next</button>", "user@example.com", "waiting", 0),
+        ("leave other Google pages alone", "https://accounts.google.com/v3/signin/challenge/dp", email + next,
+         "user@example.com", "waiting", 0),
+        ("leave other sites alone", "https://auth.openvpn.com/confirmidentifier", email + next, "user@example.com", "waiting", 0),
+    ]
+    let views = cases.map { item in
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 680), configuration: config)
+        view.loadSimulatedRequest(URLRequest(url: URL(string: item.1)!), responseHTML:
+            "<body><script>function count() { document.title += 'x' }</script>" + item.2)
+        return view
+    }
+    func wait(_ done: () -> Bool) {
+        let end = Date(timeIntervalSinceNow: 10)
+        while !done(), Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
+    }
+    wait { views.allSatisfy { !$0.isLoading && $0.url != nil } }
+    // Ask twice in a row, as the half-second checks do. The second must not click again.
+    for round in 1...2 {
+        var answers = [Int: String](), titles = [Int: String]()
+        for (index, view) in views.enumerated() {
+            view.callAsyncJavaScript(SignInWindow.inspect, arguments: ["account": cases[index].3],
+                                     in: nil, in: .defaultClient) { result in
+                answers[index] = (try? result.get()) as? String ?? "failed"
+                view.evaluateJavaScript("document.title") { title, _ in titles[index] = title as? String ?? "failed" }
+            }
+        }
+        wait { titles.count == cases.count }
+        for (index, item) in cases.enumerated() {
+            let expected = round == 2 && item.4 == "continued" ? "waiting" : item.4
+            check(answers[index] == expected, item.0)
+            check(titles[index] == String(repeating: "x", count: item.5), "clicks: " + item.0)
+        }
+    }
+}
+
 func testSignIn() {
     let profile = Data("client\r\n# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@My-Team.openvpn.com [Region (City)]\r\n".utf8)
     let start = "https://my-team.openvpn.com/sign-in?nonce=123%20example"
@@ -86,7 +136,7 @@ func testSignIn() {
                    "https://accounts.google.com:8443", "https://accounts.google.com.evil.test"] {
         let js = JSContext()!
         js.evaluateScript("""
-        const location = { origin: '\(origin)' };
+        const location = { origin: '\(origin)', pathname: '/' };
         let clicks = 0, listeners = 0;
         const choice = { offsetWidth: 10, dataset: {}, getAttribute: () => 'user@example.com',
                          click: () => clicks++ };

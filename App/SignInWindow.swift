@@ -173,9 +173,29 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     // Pick the remembered account from Google's list, or the only account listed. Report "needs"
     // when the page asks for an email, password, verification code or a different account.
+    // Google sometimes shows the account with only a Next button ("Verify it's you"). Press it, and
+    // "needs" follows if the next step wants a password or code. If anything looks different, leave
+    // the page alone and the window appears after the usual wait. An early click can be lost while
+    // the page is still starting, so allow a few.
     static let inspect = """
       if (location.origin !== 'https://\(Login.googleHost)') return 'waiting';
       const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+      // Google's email box is a text field marked autocomplete="username webauthn", so match words.
+      const fields = 'input[type=password], input[type=email], input[type=tel], input[name=identifier], ' +
+        'input[autocomplete~=username], input[autocomplete~=current-password], ' +
+        'input[autocomplete~="one-time-code"], [data-challengetype]';
+      const asks = [...document.querySelectorAll(fields)].some(visible);
+      if (!asks && location.pathname.endsWith('/confirmidentifier')) {
+        const shown = [...document.querySelectorAll('div, span')].some(e => !e.children.length && visible(e) &&
+          e.textContent.trim().toLowerCase() === account);
+        const buttons = [...document.querySelectorAll('button, [role=button]')].filter(e => visible(e) && !e.disabled);
+        const next = globalThis.quietvpnNext ??= { clicks: 0, last: 0 };
+        if (!account || !shown || buttons.length !== 1 || next.clicks >= 3 || Date.now() - next.last < 2000) return 'waiting';
+        next.clicks++;
+        next.last = Date.now();
+        buttons[0].click();
+        return 'continued';
+      }
       const choices = [...document.querySelectorAll('[data-identifier]')].filter(visible);
       if (choices.length) {
         const pick = choices.find(e => (e.getAttribute('data-identifier') || '').toLowerCase() === account)
@@ -184,11 +204,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         if (!pick.dataset.quietvpnPicked) { pick.dataset.quietvpnPicked = '1'; pick.click(); }
         return 'picked';
       }
-      // Google's email box is a text field marked autocomplete="username webauthn", so match words.
-      const fields = 'input[type=password], input[type=email], input[type=tel], input[name=identifier], ' +
-        'input[autocomplete~=username], input[autocomplete~=current-password], ' +
-        'input[autocomplete~="one-time-code"], [data-challengetype]';
-      return [...document.querySelectorAll(fields)].some(visible) ? 'needs' : 'waiting';
+      return asks ? 'needs' : 'waiting';
     """
 
     static let recordAccount = """
@@ -217,8 +233,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
                                     in: nil, in: .defaultClient) { [weak self] result in
             guard let self, self.active, self.watch != nil,
                   self.login.trustedHost(self.webView.url) == Login.googleHost,
-                  case .success(let value) = result, value as? String == "needs" else { return }
-            self.show("the page asks for input")
+                  case .success(let value) = result else { return }
+            switch value as? String {
+            case "needs": self.show("the page asks for input")
+            case "continued": log.notice("Google asked to confirm the remembered account; continuing")
+            default: break
+            }
         }
     }
 
