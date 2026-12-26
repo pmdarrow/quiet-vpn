@@ -42,17 +42,22 @@ func testStalledSignIn() {
 // Google's "Verify it's you" page: press its only button for the remembered account, and nothing else.
 func testConfirmAccount() {
     let email = "<div>user@example.com</div>", next = "<button onclick='count()'>Next</button>"
+    // Copied from Google's loading overlay: it has a size but can't be seen.
+    let overlay = "<div aria-hidden=true style='visibility:hidden'><button style='width:72px;height:56px' onclick='count()'></button></div>"
     let path = "https://accounts.google.com/v3/signin/confirmidentifier?x=1"
     // label, address, page, remembered account, first answer, clicks
     let cases: [(String, String, String, String, String, Int)] = [
         ("continue with the remembered account", path, email + next, "user@example.com", "continued", 1),
-        ("leave another account alone", path, email + next, "other@example.com", "waiting", 0),
-        ("leave a longer address alone", path, "<div>not-user@example.com</div>" + next, "user@example.com", "waiting", 0),
-        ("leave the page alone without a remembered account", path, email + next, "", "waiting", 0),
+        ("ignore Google's invisible overlay", path, overlay + email + next, "user@example.com", "continued", 1),
+        ("ignore a transparent button", path, email + next + "<div style='opacity:0'><button>x</button></div>",
+         "user@example.com", "continued", 1),
+        ("leave another account alone", path, email + next, "other@example.com", "unclear: account not shown, buttons 1", 0),
+        ("leave a longer address alone", path, "<div>not-user@example.com</div>" + next, "user@example.com", "unclear: account not shown, buttons 1", 0),
+        ("leave the page alone without a remembered account", path, email + next, "", "unclear: account not shown, buttons 1", 0),
         ("ask for a password", path, email + "<input type=password>" + next, "user@example.com", "needs", 0),
         ("ask for a code", path, email + "<input type=tel>" + next, "user@example.com", "needs", 0),
-        ("don't choose between buttons", path, email + next + next, "user@example.com", "waiting", 0),
-        ("ignore a disabled button", path, email + "<button disabled>Next</button>", "user@example.com", "waiting", 0),
+        ("don't choose between buttons", path, email + next + next, "user@example.com", "unclear: account shown, buttons 2", 0),
+        ("ignore a disabled button", path, email + "<button disabled>Next</button>", "user@example.com", "unclear: account shown, buttons 0", 0),
         ("leave other Google pages alone", "https://accounts.google.com/v3/signin/challenge/dp", email + next,
          "user@example.com", "waiting", 0),
         ("leave other sites alone", "https://auth.openvpn.com/confirmidentifier", email + next, "user@example.com", "waiting", 0),

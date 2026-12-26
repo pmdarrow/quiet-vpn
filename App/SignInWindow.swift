@@ -29,6 +29,8 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private let open: (WKWebView, URL) -> Void
     private var stalled: Timer?
     private var reloaded = false
+    // Why the script left Google's "Verify it's you" page alone, for the log.
+    private var unclear: String?
 
     // The Google account you signed in with. Later sign-ins choose it from Google's account list.
     private static let accountKey = "signInAccount"
@@ -69,6 +71,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
             guard login.trustedHost(url) != nil else { self.block(url); return }
             log.notice("Sign-in page: \(Self.place(url))")
             self.stalled?.invalidate()
+            self.unclear = nil
             self.wait()
         }
     }
@@ -109,7 +112,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         let left = Self.limit - Date().timeIntervalSince(started)
         reveal?.invalidate()
         reveal = Timer.scheduledTimer(withTimeInterval: max(0, min(Self.patience, left)), repeats: false) { [weak self] _ in
-            self?.show("it is taking too long")
+            self?.show("it is taking too long" + (self?.unclear.map { " (\($0))" } ?? ""))
         }
     }
 
@@ -186,11 +189,14 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         'input[autocomplete~="one-time-code"], [data-challengetype]';
       const asks = [...document.querySelectorAll(fields)].some(visible);
       if (!asks && location.pathname.endsWith('/confirmidentifier')) {
-        const shown = [...document.querySelectorAll('div, span')].some(e => !e.children.length && visible(e) &&
+        const shown = !!account && [...document.querySelectorAll('div, span')].some(e => visible(e) &&
           e.textContent.trim().toLowerCase() === account);
-        const buttons = [...document.querySelectorAll('button, [role=button]')].filter(e => visible(e) && !e.disabled);
+        // Google's loading overlay takes up space but is invisible, and it has a button of its own.
+        const buttons = [...document.querySelectorAll('button, [role=button]')].filter(e => visible(e) && !e.disabled &&
+          e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && !e.closest('[aria-hidden=true]'));
+        if (!shown || buttons.length !== 1) return `unclear: account ${shown ? 'shown' : 'not shown'}, buttons ${buttons.length}`;
         const next = globalThis.quietvpnNext ??= { clicks: 0, last: 0 };
-        if (!account || !shown || buttons.length !== 1 || next.clicks >= 3 || Date.now() - next.last < 2000) return 'waiting';
+        if (next.clicks >= 3 || Date.now() - next.last < 2000) return 'waiting';
         next.clicks++;
         next.last = Date.now();
         buttons[0].click();
@@ -237,6 +243,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
             switch value as? String {
             case "needs": self.show("the page asks for input")
             case "continued": log.notice("Google asked to confirm the remembered account; continuing")
+            case let answer?: self.unclear = answer.hasPrefix("unclear") ? answer : nil
             default: break
             }
         }
