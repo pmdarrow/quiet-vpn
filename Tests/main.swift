@@ -90,6 +90,8 @@ check((try? NetworkPlan(data: Data(count: 65537))) == nil, "reject oversized pay
 check(Service.requirement(hash: "bogus") == nil, "reject invalid code hash")
 testSignIn()
 testConfirmAccount()
+testPasskey()
+testOnePassword()
 testStalledSignIn()
 var retry = Reconnect()
 check((0..<8).map { _ in retry.nextDelay() } == [2, 4, 8, 16, 32, 60, 60, 60], "bounded backoff")

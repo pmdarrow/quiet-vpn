@@ -25,6 +25,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var connectedSince: Date?
     private var clock: Timer?
     private let domainsWindow = DomainsWindow()
+    private var signInChoice: SignInChoice?
+    private var passkeySetup: PasskeySetup?
+    // Google wanted proof, so connect once you've chosen how to answer.
+    private var connectAfterChoice = false
+    // You chose Sign In Manually, so show Google's page this time. The next sign-in offers the choice again.
+    private var choicePostponed = false
     private var animation: Timer?
     private var phase: CGFloat = 0
 
@@ -52,6 +58,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // Quitting closes these windows too, but that isn't a choice to sign in by hand.
+        signInChoice?.onChoose = nil
+        passkeySetup?.onClose = nil
         monitor.cancel()
         disconnect()
     }
@@ -174,6 +183,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let profiles = NSMenuItem(title: "Profile", action: nil, keyEquivalent: "")
         profiles.submenu = profileMenu()
         menu.addItem(profiles)
+        row("Google Sign-In…", #selector(chooseSignIn))
         menu.addItem(.separator())
         row("Run at Startup", #selector(toggleRunAtStartup), checked: Settings.runAtStartup())
         row("Auto Connect", #selector(toggleAutoConnect), checked: Settings.autoConnect())
@@ -228,6 +238,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .connected:
             finishSignIn()
             connected = true
+            choicePostponed = false
             backoff.reset()
             logins = 0
             show("Connected", connected: true)
@@ -243,14 +254,68 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let window = SignInWindow(login: login)
             signInWindow = window
             window.onReveal = { [weak self] in self?.show("Waiting for sign-in", busy: true) }
+            window.onApproval = { [weak self, weak window] name in
+                self?.show(name.map { "Waiting for \($0)" } ?? (window?.isVisible == true ? "Waiting for sign-in" : "Signing in…"), busy: true)
+            }
             window.onCancel = { [weak self] issue in
                 self?.stopIssue = issue
                 self?.disconnect()
+            }
+            if !choicePostponed {
+                window.onProofNeeded = { [weak self] in
+                    // Stop this attempt. Choosing starts a new one.
+                    self?.stopIssue = .login
+                    self?.disconnect()
+                    self?.openSignInChoice(offered: true)
+                }
             }
             show(visible ? "Waiting for sign-in" : "Signing in…", busy: true)
             window.load(visible: visible)
         case .finished: break
         }
+    }
+
+    @objc private func chooseSignIn() {
+        openSignInChoice(offered: false)
+    }
+
+    private func openSignInChoice(offered: Bool) {
+        if offered { connectAfterChoice = true }
+        // One window at a time, so connecting again returns to a setup you already started.
+        if let passkeySetup { passkeySetup.show(); return }
+        if let signInChoice { signInChoice.show(); return }
+        let choice = SignInChoice(offered: connectAfterChoice)
+        signInChoice = choice
+        choice.onChoose = { [weak self] outcome in
+            guard let self else { return }
+            self.signInChoice = nil
+            switch outcome {
+            case .passkey: self.openPasskeySetup()
+            case .ready: self.finishChoice()
+            case .notNow:
+                guard self.connectAfterChoice else { return }
+                self.finishChoice()
+                self.choicePostponed = true
+            }
+        }
+        choice.show()
+    }
+
+    private func openPasskeySetup() {
+        let setup = PasskeySetup()
+        passkeySetup = setup
+        setup.onClose = { [weak self] made in
+            guard let self else { return }
+            self.passkeySetup = nil
+            if made { self.finishChoice() } else { self.openSignInChoice(offered: false) }
+        }
+        setup.show()
+    }
+
+    // Use the new choice right away, or show Google's page after Sign In Manually.
+    private func finishChoice() {
+        connectAfterChoice = false
+        if hasProfile, !connected { connect() }
     }
 
     @objc private func toggleRunAtStartup() {
@@ -280,6 +345,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func connect() {
         log.notice("Connect requested")
+        choicePostponed = false
         enabled = true
         backoff.reset()
         logins = 0
@@ -398,16 +464,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.messageText = "QuietVPN"
         a.informativeText = text
         a.present()
-    }
-}
-
-extension NSAlert {
-    // Bring the dialog forward and show it at once, without the zoom-in animation.
-    @discardableResult
-    func present() -> NSApplication.ModalResponse {
-        window.animationBehavior = .none
-        NSApp.activate()
-        return runModal()
     }
 }
 

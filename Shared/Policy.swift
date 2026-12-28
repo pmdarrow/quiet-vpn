@@ -68,6 +68,15 @@ struct Login {
         return host
     }
 
+    // After a new sign-in, Google also signs you in to YouTube and its site for your country, one redirect
+    // each. Allow just those steps. They never count as a trusted page.
+    static func isGoogleRelay(_ url: URL?) -> Bool {
+        guard let url, url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
+              url.user == nil, url.password == nil, url.path == "/accounts/SetSID",
+              let host = url.host(percentEncoded: true)?.lowercased() else { return false }
+        return host == "accounts.youtube.com" || host.wholeMatch(of: #/accounts\.google\.[a-z]{2,3}(\.[a-z]{2})?/#) != nil
+    }
+
     // The organization's own page that tells the gateway you have signed in.
     func isConnectPage(_ url: URL?) -> Bool {
         trustedHost(url) != nil && trustedHost(url) == tenant && url?.path == "/connect"

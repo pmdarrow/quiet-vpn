@@ -44,6 +44,7 @@ func testConfirmAccount() {
     let email = "<div>user@example.com</div>", next = "<button onclick='count()'>Next</button>"
     // Copied from Google's loading overlay: it has a size but can't be seen.
     let overlay = "<div aria-hidden=true style='visibility:hidden'><button style='width:72px;height:56px' onclick='count()'></button></div>"
+    let box = "<input type=text id=identifierId autocomplete='username webauthn'><div id=identifierNext>" + next + "</div>"
     let path = "https://accounts.google.com/v3/signin/confirmidentifier?x=1"
     // label, address, page, remembered account, first answer, clicks
     let cases: [(String, String, String, String, String, Int)] = [
@@ -58,7 +59,42 @@ func testConfirmAccount() {
         ("ask for a code", path, email + "<input type=tel>" + next, "user@example.com", "needs", 0),
         ("don't choose between buttons", path, email + next + next, "user@example.com", "unclear: account shown, buttons 2", 0),
         ("ignore a disabled button", path, email + "<button disabled>Next</button>", "user@example.com", "unclear: account shown, buttons 0", 0),
-        ("leave other Google pages alone", "https://accounts.google.com/v3/signin/challenge/dp", email + next,
+        ("show a password step before it is drawn", "https://accounts.google.com/v3/signin/challenge/pwd?x=1", "",
+         "user@example.com", "needs", 0),
+        ("never press Next on a phone prompt", "https://accounts.google.com/v3/signin/challenge/dp", email + next,
+         "user@example.com", "needs", 0),
+        ("passkey: leave its page to the passkey", "https://accounts.google.com/v3/signin/challenge/pk?x=1", "",
+         "user@example.com", "waiting", 0),
+        ("show the passkey page without one", "https://accounts.google.com/v3/signin/challenge/pk", "", "user@example.com", "needs", 0),
+        ("passkey: show its page when it wasn't used", "https://accounts.google.com/v3/signin/challenge/pk/error", "",
+         "user@example.com", "needs", 0),
+        ("passkey: turn down a password step", "https://accounts.google.com/v3/signin/challenge/pwd",
+         "<input type=password name=Passwd><button onclick='count();count()'>Next</button><button onclick='count()'>Try another way</button>",
+         "user@example.com", "another way", 1),
+        ("passkey: wait while the email step is still there", "https://accounts.google.com/v3/signin/challenge/pwd",
+         "<input id=identifierId><button onclick='count()'>Try another way</button>", "user@example.com", "waiting", 0),
+        ("passkey: choose the passkey", "https://accounts.google.com/v3/signin/challenge/selection",
+         "<div data-challengetype=1 onclick='count();count()'>Password</div><div data-challengetype=53 onclick='count()'>Use your passkey</div>",
+         "user@example.com", "another way", 1),
+        ("passkey: start its page", "https://accounts.google.com/v3/signin/challenge/pk/presend",
+         "<button onclick='count()'>Continue</button><button onclick='count();count()'>Try another way</button>",
+         "user@example.com", "another way", 1),
+        ("passkey: enter the remembered account", "https://accounts.google.com/v3/signin/identifier", box, "user@example.com", "typed", 1),
+        ("passkey: ask when no account is remembered", "https://accounts.google.com/v3/signin/identifier", box, "", "needs", 0),
+        ("passkey: keep what you typed", "https://accounts.google.com/v3/signin/identifier",
+         box.replacingOccurrences(of: "<input ", with: "<input value=me "), "user@example.com", "needs", 0),
+        ("ask for the account without a passkey", "https://accounts.google.com/v3/signin/identifier", box, "user@example.com", "needs", 0),
+        ("1password: answer the password", "https://accounts.google.com/v3/signin/challenge/pwd",
+         "<div style='display:none'><input type=password name=Passwd></div>", "user@example.com", "password", 0),
+        ("1password: wait for the password box", "https://accounts.google.com/v3/signin/challenge/pwd", "", "user@example.com", "waiting", 0),
+        ("1password: answer the code", "https://accounts.google.com/v3/signin/challenge/totp", "<input name=totpPin>", "user@example.com", "code", 0),
+        ("1password: choose the code", "https://accounts.google.com/v3/signin/challenge/selection",
+         "<div data-challengetype=39 onclick='count()'>Tap Yes</div><div data-challengetype=6 onclick='count();count()'>Get a code</div>",
+         "user@example.com", "another way", 2),
+        ("1password: turn down a phone prompt", "https://accounts.google.com/v3/signin/challenge/dp",
+         "<button>Resend</button><button onclick='count()'> Try another way </button>", "user@example.com", "another way", 1),
+        ("1password: enter the remembered account", "https://accounts.google.com/v3/signin/identifier", box, "user@example.com", "typed", 1),
+        ("leave other Google pages alone", "https://accounts.google.com/v3/signin/other", email + next,
          "user@example.com", "waiting", 0),
         ("leave other sites alone", "https://auth.openvpn.com/confirmidentifier", email + next, "user@example.com", "waiting", 0),
     ]
@@ -75,11 +111,12 @@ func testConfirmAccount() {
         while !done(), Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
     }
     wait { views.allSatisfy { !$0.isLoading && $0.url != nil } }
+    func method(_ label: String) -> String { ["passkey", "1password"].first { label.hasPrefix($0 + ":") } ?? "" }
     // Ask twice in a row, as the half-second checks do. The second must not click again.
     for round in 1...2 {
         var answers = [Int: String](), titles = [Int: String]()
         for (index, view) in views.enumerated() {
-            view.callAsyncJavaScript(SignInWindow.inspect, arguments: ["account": cases[index].3],
+            view.callAsyncJavaScript(SignInWindow.inspect, arguments: ["account": cases[index].3, "method": method(cases[index].0)],
                                      in: nil, in: .defaultClient) { result in
                 answers[index] = (try? result.get()) as? String ?? "failed"
                 view.evaluateJavaScript("document.title") { title, _ in titles[index] = title as? String ?? "failed" }
@@ -87,7 +124,7 @@ func testConfirmAccount() {
         }
         wait { titles.count == cases.count }
         for (index, item) in cases.enumerated() {
-            let expected = round == 2 && item.4 == "continued" ? "waiting" : item.4
+            let expected = round == 2 && ["continued", "typed", "another way"].contains(item.4) ? "waiting" : item.4
             check(answers[index] == expected, item.0)
             check(titles[index] == String(repeating: "x", count: item.5), "clicks: " + item.0)
         }
@@ -129,6 +166,20 @@ func testSignIn() {
         check(SignInWindow.navigation(url, mainFrame: nil, login: login) == .blockSignIn, "cancel untrusted pop-up")
         check(SignInWindow.navigation(url, mainFrame: false, login: login) == .blockFrame, "isolate blocked frame")
     }
+    // Google's own redirects after a new sign-in are allowed in passing, but never trusted.
+    for (raw, ok) in [("https://accounts.youtube.com/accounts/SetSID?x=1", true), ("https://accounts.google.ca/accounts/SetSID", true),
+                      ("https://accounts.google.co.uk/accounts/SetSID", true), ("https://accounts.youtube.com/", false),
+                      ("https://accounts.google.ca/v3/signin/identifier", false), ("http://accounts.google.ca/accounts/SetSID", false),
+                      ("https://accounts.google.ca:8443/accounts/SetSID", false), ("https://me@accounts.google.ca/accounts/SetSID", false),
+                      ("https://accounts.google.ca.evil.test/accounts/SetSID", false), ("https://accounts.google.evil/accounts/SetSID", false),
+                      ("https://www.youtube.com/accounts/SetSID", false)] {
+        let url = URL(string: raw)
+        check(Login.isGoogleRelay(url) == ok, "Google redirect \(raw)")
+        check(login.trustedHost(url) == nil, "never trust \(raw)")
+        check(SignInWindow.navigation(url, mainFrame: true, login: login) == (ok ? .allow : .blockSignIn), "follow only Google's redirect \(raw)")
+        check(SignInWindow.navigation(url, mainFrame: nil, login: login) == .blockSignIn, "no pop-up for \(raw)")
+        check(SignInWindow.navigation(url, mainFrame: false, login: login) == .blockFrame, "no frame for \(raw)")
+    }
     for name in ["", "my-team.openvpn.com.evil.test", "sub.my-team.openvpn.com", "bad_1.openvpn.com",
                  "my-team.openvpn.com:443", "*.openvpn.com", "attacker.test", "other.openvpn.com"] {
         let other = Data("# OVPN_FRIENDLY_PROFILE_NAME=\(name)".utf8)
@@ -145,9 +196,9 @@ func testSignIn() {
         let clicks = 0, listeners = 0;
         const choice = { offsetWidth: 10, dataset: {}, getAttribute: () => 'user@example.com',
                          click: () => clicks++ };
-        const document = { querySelectorAll: () => [choice], addEventListener: () => listeners++ };
+        const document = { querySelector: () => null, querySelectorAll: () => [choice], addEventListener: () => listeners++ };
         \(SignInWindow.recordAccount)
-        (function(account) { \(SignInWindow.inspect) })('user@example.com');
+        (function(account, method) { \(SignInWindow.inspect) })('user@example.com', 'passkey');
         """)
         let google = origin == "https://accounts.google.com"
         check(js.exception == nil, "account scripts execute")
