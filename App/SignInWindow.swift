@@ -36,18 +36,15 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private let open: (WKWebView, URL) -> Void
     private var stalled: Timer?
     private var reloaded = false
-    // Why the script left Google's "Verify it's you" page alone, for the log.
-    private var unclear: String?
+    private var unclear = false
     private let passkey: Passkey?
     private let authenticator: PasskeyAuthenticator
     private let presence = Presence()
     private var confirming = false
     private let item: OnePasswordItem?
-    private let onePassword = OnePassword()
-    private let readItem: ((OnePasswordItem) async throws -> GoogleCredentials)?
-    private var credentials: GoogleCredentials?
+    private let onePassword: OnePassword
     // Each step is answered once, so a rejected password is never sent again and again.
-    private var answered = Set<String>()
+    private var answered = Set<OnePassword.Factor>()
 
     // The Google account you signed in with. Later sign-ins choose it from Google's account list.
     private static let accountKey = "signInAccount"
@@ -62,14 +59,14 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     // Tests replace the cookie store, the stall time, how Google is answered and how a page is opened.
     init(login: Login, store: WKWebsiteDataStore = .default(), stall: TimeInterval = SignInWindow.stall,
          passkey: Passkey? = GoogleMethod.current() == .passkey ? .saved() : nil, authenticator: PasskeyAuthenticator? = nil,
-         item: OnePasswordItem? = .saved(), readItem: ((OnePasswordItem) async throws -> GoogleCredentials)? = nil,
+         item: OnePasswordItem? = .saved(), onePassword: OnePassword = OnePassword(),
          open: @escaping (WKWebView, URL) -> Void = { $0.load(URLRequest(url: $1)) }) {
         self.login = login
         self.stall = stall
         self.open = open
         self.passkey = passkey
         self.item = passkey == nil ? item : nil
-        self.readItem = readItem
+        self.onePassword = onePassword
         self.authenticator = authenticator ?? PasskeyAuthenticator(confirm: presence.confirm)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
@@ -95,22 +92,15 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         if passkey != nil {
             webView.configuration.userContentController.addScriptMessageHandler(WeakReplyHandler(self), contentWorld: .page, name: "passkey")
         }
-        // Log each page the sign-in passes through, including in-page route changes.
+        // Track progress, including in-page navigation, without recording the URL.
         trail = webView.observe(\.url, options: [.new]) { [weak self] webView, _ in
             guard let self, self.active, let url = webView.url else { return }
-            guard login.trustedHost(url) != nil || Login.isGoogleRelay(url) else { self.block(url); return }
-            log.notice("Sign-in page: \(Self.place(url))")
+            guard login.trustedHost(url) != nil || Login.isGoogleRelay(url) else { self.block(); return }
+            log.notice("Sign-in page: \(login.logStage(url))")
             self.stalled?.invalidate()
-            self.unclear = nil
+            self.unclear = false
             self.wait()
         }
-    }
-
-    // Site, path and parameter names only. Never parameter values, and hide path parts that look like tokens.
-    static func place(_ url: URL) -> String {
-        let path = url.path.split(separator: "/").map { $0.count > 24 ? "…" : String($0) }.joined(separator: "/")
-        let names = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.map(\.name) ?? []
-        return (url.host ?? "?") + "/" + path + (names.isEmpty ? "" : " ?" + names.joined(separator: "&"))
     }
 
     var isVisible: Bool { window.isVisible && !transparent }
@@ -134,12 +124,6 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     func load(visible: Bool) {
         guard active else { return }
         log.notice("Sign-in started\(visible || self.isVisible ? "" : " (hidden)")")
-        // Which CloudConnexa sign-in cookies exist, by name only, to tell an expired login from a partial one.
-        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-            let names = cookies.filter { $0.domain.hasSuffix("openvpn.com") && $0.name.hasSuffix("_token") }
-                .map { "\($0.domain) \($0.name)" }.sorted()
-            log.notice("CloudConnexa cookies: \(names.isEmpty ? "none" : names.joined(separator: ", "))")
-        }
         open(webView, login.url)
         if visible || isVisible {
             show()
@@ -157,7 +141,8 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         let left = Self.limit - Date().timeIntervalSince(started)
         reveal?.invalidate()
         reveal = Timer.scheduledTimer(withTimeInterval: max(0, min(Self.patience, left)), repeats: false) { [weak self] _ in
-            self?.show("it is taking too long" + (self?.unclear.map { " (\($0))" } ?? ""))
+            guard let self else { return }
+            self.show(self.unclear ? "the account confirmation page was unclear" : "it is taking too long")
         }
     }
 
@@ -190,14 +175,13 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         stopTimers()
         presence.cancel()
         onePassword.cancel()
-        credentials = nil
         window.orderOut(nil)
         webView.stopLoading()
     }
 
-    private func block(_ url: URL?) {
+    private func block() {
         guard active else { return }
-        log.error("Blocked unexpected sign-in destination: \(Login.site(url))")
+        log.error("Blocked unexpected sign-in destination")
         finish()
         onCancel?(.untrustedLogin)
     }
@@ -215,7 +199,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private func show(_ reason: String = "a sign-in was already showing") {
         stopTimers()
         guard active, !isVisible else { return }
-        guard let host = pageHost(webView.url ?? login.url) else { block(webView.url); return }
+        guard let host = pageHost(webView.url ?? login.url) else { block(); return }
         displayHost(host)
         log.notice("Showing the sign-in window because \(reason)")
         setTransparent(false)
@@ -258,8 +242,14 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         const passkey = method === 'passkey', step = location.pathname.split('/challenge/')[1];
         if (passkey && step === 'pk') return 'waiting';
         if (passkey && step.startsWith('pk/') && step !== 'pk/presend') return 'needs';
-        if (!passkey && step === 'pwd') return document.querySelector('input[name=Passwd]') ? 'password' : 'waiting';
-        if (!passkey && step === 'totp') return document.querySelector('input[name=totpPin], #totpPin') ? 'code' : 'waiting';
+        if (!passkey && (step === 'pwd' || step === 'totp')) {
+          const field = document.querySelector(step === 'pwd' ? 'input[name=Passwd]' : 'input[name=totpPin], #totpPin');
+          if (!field) return 'waiting';
+          // Check the account before asking 1Password, then check again before filling.
+          if (field.value || !account || ![...document.querySelectorAll('div, span')].some(e =>
+              e.textContent.trim().toLowerCase() === account)) return 'needs';
+          return step === 'pwd' ? 'password' : 'code';
+        }
         // The address changes before the page does. Until then these are the last step's buttons, so wait.
         const drawn = e => e.offsetWidth > 0;
         const last = step === 'pwd' ? '#identifierId' : 'input[name=Passwd], #identifierId';
@@ -347,11 +337,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
                     self.finish()
                     offer()
                 } else { self.show("the page asks for input") }
-            case "password", "code": self.answer(value as? String ?? "")
+            case "password": self.answer(.password)
+            case "code": self.answer(.code)
             case "another way": log.notice("Google suggested another way to sign in; asking to use the \(self.passkey != nil ? "passkey" : "2FA code")")
             case "typed": log.notice("Google asked for the account; using the remembered one")
             case "continued": log.notice("Google asked to confirm the remembered account; continuing")
-            case let answer?: self.unclear = answer.hasPrefix("unclear") ? answer : nil
+            case let answer?: self.unclear = answer.hasPrefix("unclear")
             default: break
             }
         }
@@ -371,9 +362,9 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         switch Self.navigation(url, mainFrame: mainFrame, login: login) {
         case .allow: return true
         case .blockFrame:
-            log.notice("Blocked embedded sign-in frame: \(Login.site(url))")
+            log.notice("Blocked embedded sign-in frame")
         case .blockSignIn:
-            block(url)
+            block()
         }
         return false
     }
@@ -390,15 +381,15 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
         guard active, let url = webView.url, login.trustedHost(url) != nil || Login.isGoogleRelay(url) else {
-            block(webView.url)
+            block()
             return
         }
-        log.notice("Sign-in redirect: \(Self.place(url))")
+        log.notice("Sign-in redirect: \(login.logStage(url))")
     }
 
     // Keep the title tied to the document on screen while the next page loads.
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        guard active, let host = pageHost(webView.url) else { block(webView.url); return }
+        guard active, let host = pageHost(webView.url) else { block(); return }
         displayHost(host)
         if host == Login.googleHost {
             webView.evaluateJavaScript(Self.recordAccount, in: nil, in: .defaultClient)
@@ -407,12 +398,12 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard active else { return }
-        log.error("Sign-in page failed: \(error.localizedDescription)")
+        log.error("Sign-in page failed (code \((error as NSError).code))")
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard active else { return }
-        log.error("Sign-in page failed to load: \(error.localizedDescription)")
+        log.error("Sign-in page failed to load (code \((error as NSError).code))")
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -478,29 +469,32 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     """
 
     // Google wants the password or 2FA code, and 1Password has both.
-    private func answer(_ kind: String) {
-        guard let item, !confirming, !answered.contains(kind) else { return }
-        answered.insert(kind)
+    private func answer(_ factor: OnePassword.Factor) {
+        guard let item, !confirming, !answered.contains(factor) else { return }
+        guard let expected = account else { show("the account is unknown"); return }
+        answered.insert(factor)
         confirming = true
         reveal?.invalidate()
         Task { @MainActor in
+            let kind = factor.rawValue
             var failure: String?
             do {
-                if credentials == nil || (kind == "code" && credentials?.codeIsFresh != true) {
-                    log.notice("Asking 1Password for the Google \(kind)")
-                    onApproval?("1Password")
-                    while Presence.screenLocked && active { try await Task.sleep(for: .milliseconds(500)) }
-                    credentials = active ? try await (readItem ?? onePassword.read)(item) : nil
+                guard active else { return }
+                log.notice("Asking 1Password for the Google \(kind)")
+                onApproval?("1Password")
+                while Presence.screenLocked && active { try await Task.sleep(for: .milliseconds(500)) }
+                guard active, account == expected, login.trustedHost(webView.url) == Login.googleHost else {
+                    throw OnePassword.Problem.failed
                 }
-                if active, let credentials {
-                    guard credentials.account == account else { throw OnePassword.Problem.failed }
-                    guard let secret = kind == "code" ? credentials.code : credentials.password else { throw OnePassword.Problem.noCode }
-                    let result = try await webView.callAsyncJavaScript(Self.fill, arguments: [
-                        "step": kind == "code" ? "totp" : "pwd", "account": credentials.account, "secret": secret,
-                    ], in: nil, contentWorld: .defaultClient) as? String
-                    if result == "done" { log.notice("Gave Google the \(kind) from 1Password") }
-                    else { failure = result ?? "the page didn't answer" }
+                let secret = try await onePassword.read(factor, in: item, expected: expected)
+                guard active, account == expected, login.trustedHost(webView.url) == Login.googleHost else {
+                    throw OnePassword.Problem.failed
                 }
+                let result = try await webView.callAsyncJavaScript(Self.fill, arguments: [
+                    "step": factor == .code ? "totp" : "pwd", "account": expected, "secret": secret,
+                ], in: nil, contentWorld: .defaultClient) as? String
+                if result == "done" { log.notice("Gave Google the \(kind) from 1Password") }
+                else { failure = "the page changed or could not be verified" }
             } catch { failure = (error as? OnePassword.Problem ?? .failed).description }
             confirming = false
             guard active else { return }
@@ -518,10 +512,10 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         guard active, let url = navigationAction.request.url, login.trustedHost(url) != nil else {
-            block(navigationAction.request.url)
+            block()
             return nil
         }
-        log.notice("Sign-in pop-up kept in the window: \(Self.place(url))")
+        log.notice("Sign-in pop-up kept in the window: \(login.logStage(url))")
         webView.load(navigationAction.request)
         return nil
     }

@@ -132,17 +132,24 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     }
 
     // Signing in also passes through Google's own country and YouTube sites.
-    static func allowed(_ url: URL?) -> Bool {
-        guard let url, url.scheme == "https", url.port == nil || url.port == 443, url.user == nil,
-              let host = url.host?.lowercased() else { return false }
-        return host == Passkey.setupHost || host == Login.googleHost || Login.isGoogleRelay(url)
+    static func allowed(_ url: URL?, allowRelay: Bool = true) -> Bool {
+        guard let host = Login.httpsHost(url) else { return false }
+        return host == Passkey.setupHost || host == Login.googleHost || (allowRelay && Login.isGoogleRelay(url))
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         // Embedded frames can't reach the passkey, so leave them to the page.
-        let ok = action.targetFrame?.isMainFrame == false || Self.allowed(action.request.url)
-        if !ok { log.notice("Passkey setup left out a page at \(Login.site(action.request.url))") }
+        let main = action.targetFrame?.isMainFrame
+        let ok = main == false || Self.allowed(action.request.url, allowRelay: main == true)
+        if !ok { log.notice("Blocked unexpected passkey setup destination") }
+        decisionHandler(ok ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        let ok = !response.isForMainFrame || Self.allowed(response.response.url)
+        if !ok { log.notice("Blocked unexpected passkey setup response") }
         decisionHandler(ok ? .allow : .cancel)
     }
 
@@ -155,7 +162,7 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if Self.allowed(action.request.url) { webView.load(action.request) }
+        if Self.allowed(action.request.url, allowRelay: false) { webView.load(action.request) }
         return nil
     }
 

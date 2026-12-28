@@ -85,9 +85,13 @@ func testConfirmAccount() {
          box.replacingOccurrences(of: "<input ", with: "<input value=me "), "user@example.com", "needs", 0),
         ("ask for the account without a passkey", "https://accounts.google.com/v3/signin/identifier", box, "user@example.com", "needs", 0),
         ("1password: answer the password", "https://accounts.google.com/v3/signin/challenge/pwd",
-         "<div style='display:none'><input type=password name=Passwd></div>", "user@example.com", "password", 0),
+         email + "<div style='display:none'><input type=password name=Passwd></div>", "user@example.com", "password", 0),
+        ("1password: don't read a password for a different account", "https://accounts.google.com/v3/signin/challenge/pwd",
+         email + "<input type=password name=Passwd>", "other@example.com", "needs", 0),
         ("1password: wait for the password box", "https://accounts.google.com/v3/signin/challenge/pwd", "", "user@example.com", "waiting", 0),
-        ("1password: answer the code", "https://accounts.google.com/v3/signin/challenge/totp", "<input name=totpPin>", "user@example.com", "code", 0),
+        ("1password: answer the code", "https://accounts.google.com/v3/signin/challenge/totp", email + "<input name=totpPin>", "user@example.com", "code", 0),
+        ("1password: decline an unidentified code request", "https://accounts.google.com/v3/signin/challenge/totp",
+         "<input name=totpPin>", "user@example.com", "needs", 0),
         ("1password: choose the code", "https://accounts.google.com/v3/signin/challenge/selection",
          "<div data-challengetype=39 onclick='count()'>Tap Yes</div><div data-challengetype=6 onclick='count();count()'>Get a code</div>",
          "user@example.com", "another way", 2),
@@ -174,12 +178,21 @@ func testSignIn() {
     // Google's own redirects after a new sign-in are allowed in passing, but never trusted.
     for (raw, ok) in [("https://accounts.youtube.com/accounts/SetSID?x=1", true), ("https://accounts.google.ca/accounts/SetSID", true),
                       ("https://accounts.google.co.uk/accounts/SetSID", true), ("https://accounts.youtube.com/", false),
+                      ("https://ACCOUNTS.GOOGLE.COM.AU:443/accounts/SetSID?x=1", true),
+                      ("https://accounts.google.zz/accounts/SetSID", false),
+                      ("https://accounts.google.zip/accounts/SetSID", false),
+                      ("https://accounts.google.xyz.uk/accounts/SetSID", false),
+                      ("https://accounts.google.ca./accounts/SetSID", false),
+                      ("https://accounts.google.ca/accounts/%53etSID", false),
+                      ("https://accounts.google.ca/accounts/SetSID/", false),
                       ("https://accounts.google.ca/v3/signin/identifier", false), ("http://accounts.google.ca/accounts/SetSID", false),
                       ("https://accounts.google.ca:8443/accounts/SetSID", false), ("https://me@accounts.google.ca/accounts/SetSID", false),
                       ("https://accounts.google.ca.evil.test/accounts/SetSID", false), ("https://accounts.google.evil/accounts/SetSID", false),
                       ("https://www.youtube.com/accounts/SetSID", false)] {
         let url = URL(string: raw)
         check(Login.isGoogleRelay(url) == ok, "Google redirect \(raw)")
+        check(PasskeySetup.allowed(url) == ok, "same redirect policy in passkey setup \(raw)")
+        check(!PasskeySetup.allowed(url, allowRelay: false), "no passkey setup relay pop-ups \(raw)")
         check(login.trustedHost(url) == nil, "never trust \(raw)")
         check(SignInWindow.navigation(url, mainFrame: true, login: login) == (ok ? .allow : .blockSignIn), "follow only Google's redirect \(raw)")
         check(SignInWindow.navigation(url, mainFrame: nil, login: login) == .blockSignIn, "no pop-up for \(raw)")

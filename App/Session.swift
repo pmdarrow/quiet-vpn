@@ -46,7 +46,7 @@ final class Session {
                     switch name {
                     case "INFO" where !detail.isEmpty:
                         guard let login = Login(message: detail, profile: config) else {
-                            log.error("Gateway sent a sign-in link for an unexpected site: \(Login.site(message: detail))")
+                            log.error("Gateway sent an invalid or untrusted sign-in link")
                             failure = .untrustedLogin
                             self.stop()
                             return
@@ -79,14 +79,14 @@ final class Session {
                                               mtu: mtu, domains: domains)
                     do { return try link.establish(plan) }
                     catch {
-                        log.error("Tunnel setup failed: \(String(describing: error))")
+                        log.error("Tunnel setup failed (code \((error as NSError).code))")
                         failure = (error as? TunnelIssue) ?? .failed
                         self?.stop()
                         return -1
                     }
                 })
             } catch {
-                log.error("Helper or setup error: \(String(describing: error))")
+                log.error("Helper or setup error (code \((error as NSError).code))")
                 failure = (error as? TunnelIssue) ?? .helper
             }
             link.close()

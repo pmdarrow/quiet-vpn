@@ -128,9 +128,9 @@ struct PasskeyAuthenticator {
                 "signature": signature.derRepresentation.base64URL, "user": passkey.user.base64URL]
     }
 
-    // For the log. System errors here describe Touch ID or the key, never the account.
+    // Never put external error descriptions in either log.
     static func reason(_ error: Error) -> String {
-        (error as? Refusal)?.description ?? error.localizedDescription
+        (error as? Refusal)?.description ?? "system error (code \((error as NSError).code))"
     }
 
     private static func data(_ value: Any?) -> Data? {

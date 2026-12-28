@@ -20,11 +20,22 @@ func testLog() throws {
     check(read(url).contains("message 49"), "log keeps the newest message")
     check(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2, "log keeps one previous file")
 
-    for (raw, site) in [("https://accounts.youtube.com/accounts/SetSID?token=secret", "https://accounts.youtube.com"),
-                        ("http://user:secret@evil.test:8443/a", "http://evil.test:8443"),
-                        ("about:blank", "about:"), ("data:text/html,secret", "data:")] {
-        check(Login.site(URL(string: raw)) == site, "name only the site of \(raw)")
+    let profile = Data("# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@private-team.openvpn.com".utf8)
+    let login = Login(message: "OPEN_URL:https://private-team.openvpn.com/", profile: profile)!
+    for (raw, stage) in [
+        ("https://private-team.openvpn.com/short-id?name_token=secret#fragment", "VPN portal"),
+        ("https://private-team.openvpn.com/connect?user@example.com", "VPN callback"),
+        ("https://auth.openvpn.com/private?tenant=private-team", "CloudConnexa authentication"),
+        ("https://sso-backend.openvpn.com/short", "CloudConnexa SSO"),
+        ("https://accounts.google.com/user%40example.com?private_name=secret", "Google"),
+        ("https://accounts.youtube.com/accounts/SetSID?token=secret", "Google relay"),
+        ("https://accounts.google.ca/accounts/SetSID?token=secret", "Google relay"),
+        ("http://user:secret@evil.test:8443/a", "untrusted"),
+        ("https://other.openvpn.com/secret", "untrusted"), ("data:text/html,secret", "untrusted")
+    ] {
+        check(login.logStage(URL(string: raw)) == stage, "fixed sign-in stage \(stage)")
     }
-    check(Login.site(nil) == "none", "name a missing site")
-    check(Login.site(message: "OPEN_URL:https://evil.test/secret") == "https://evil.test", "name the starting site")
+    check(login.logStage(nil) == "untrusted", "no missing destination metadata")
+    let error = NSError(domain: "private-team", code: 32, userInfo: [NSLocalizedDescriptionKey: "user@example.com"])
+    check(PasskeyAuthenticator.reason(error) == "system error (code 32)", "passkey log drops external error text")
 }

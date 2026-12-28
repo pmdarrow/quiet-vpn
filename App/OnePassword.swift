@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Synchronization
 
 // The 1Password item with your Google login. These IDs aren't secret: reading it still needs your approval.
 struct OnePasswordItem: Codable, Equatable {
@@ -14,24 +15,19 @@ struct OnePasswordItem: Codable, Equatable {
     static func delete(_ store: UserDefaults = .standard) { store.removeObject(forKey: key) }
 }
 
-struct GoogleCredentials {
-    let account: String, password: String, code: String?
-    let read = Date()
-    // Codes change every 30 seconds, and Google accepts the one before, so a recent code still works.
-    var codeIsFresh: Bool { code != nil && Date().timeIntervalSince(read) < 20 }
-}
-
 // What the sign-in choice needs from 1Password, so tests can stand in for it.
 protocol LoginReader: AnyObject {
     func accounts() async throws -> [OnePassword.Account]
     func choices(in account: OnePassword.Account) async throws -> [OnePassword.Choice]
-    func read(_ item: OnePasswordItem) async throws -> GoogleCredentials
+    func validate(_ choice: OnePassword.Choice) async throws
     func cancel()
 }
 
-// Reads one item through 1Password's command-line tool. 1Password asks you to approve, and nothing read is
-// kept, written down or logged. QuietVPN never changes anything in 1Password.
-final class OnePassword: LoginReader {
+// Only request individual fields from the signed CLI. A full item can include the OTP seed,
+// notes and unrelated secrets. Never fall back to reading one, even if a field is missing.
+final class OnePassword: LoginReader, Sendable {
+    enum Factor: String { case password, code }
+
     enum Problem: Error, CustomStringConvertible {
         case missing, disconnected, declined, slow, noPassword, noCode, failed
         var description: String {
@@ -58,10 +54,16 @@ final class OnePassword: LoginReader {
 
     private static let places = ["/opt/homebrew/bin/op", "/usr/local/bin/op"]
     private static let signer = "identifier \"com.1password.op\" and anchor apple generic and certificate leaf[subject.OU] = \"2BUA8C4S2C\""
-    private let lock = NSLock()
-    private var process: Process?
-    private var late = false
-    private var cancelled = false
+    private struct State {
+        var process: Process?
+        var late = false
+        var cancelled = false
+    }
+    private let state = Mutex(State())
+    typealias Simulation = @MainActor @Sendable ([String], Bool) throws -> Data
+    private let simulate: Simulation?
+
+    init(simulate: Simulation? = nil) { self.simulate = simulate }
 
     // Only a tool signed by 1Password may be asked for your password.
     static func tool() -> URL? {
@@ -75,66 +77,124 @@ final class OnePassword: LoginReader {
 
     // The accounts the 1Password app is signed in to. Listing them doesn't unlock anything.
     func accounts() async throws -> [Account] {
-        let accounts = try Self.accounts(try await run(["account", "list"]))
+        let accounts = try Self.accounts(try await run(["account", "list", "--format", "json"]))
         guard !accounts.isEmpty else { throw Problem.disconnected }
         return accounts
     }
 
     // Google logins in one account. 1Password asks you to approve each account separately.
     func choices(in account: Account) async throws -> [Choice] {
-        try Self.choices(try await run(["item", "list", "--categories", "Login", "--account", account.id]), account: account.id)
+        try Self.choices(try await run(["item", "list", "--categories", "Login", "--account", account.id,
+                                       "--format", "json"]), account: account.id)
     }
 
-    func read(_ item: OnePasswordItem) async throws -> GoogleCredentials {
-        try Self.credentials(try await run(["item", "get", item.id, "--vault", item.vault, "--account", item.account]))
+    // Validate IDs before putting them into a secret reference. Neither the profile nor a saved
+    // preference may supply a field name, a query string or an extra command-line option.
+    private func checkAccount(_ item: OnePasswordItem, expected: String) async throws {
+        for id in [item.account, item.vault, item.id] {
+            guard (1...128).contains(id.utf8.count),
+                  id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { throw Problem.failed }
+        }
+        let value = try await field(.username, in: item)
+        guard let user = Login.email(value) else { throw Problem.noPassword }
+        guard user == expected else { throw Problem.failed }
+    }
+
+    private enum Field: String {
+        case username, password
+        case passwordPurpose = "password?attribute=purpose"
+    }
+
+    private func field(_ field: Field, in item: OnePasswordItem) async throws -> String {
+        let reference = "op://\(item.vault)/\(item.id)/\(field.rawValue)"
+        let data = try await run(["read", reference, "--account", item.account, "--no-newline"])
+        // Preserve whitespace in the password, including a trailing newline.
+        guard let value = String(data: data, encoding: .utf8), !value.isEmpty else { throw Problem.noPassword }
+        return value
+    }
+
+    // --otp returns only the generated code, even if the OTP field has a custom label.
+    private func codeArguments(_ item: OnePasswordItem) -> [String] {
+        ["item", "get", item.id, "--vault", item.vault, "--account", item.account, "--otp"]
+    }
+
+    func validate(_ choice: Choice) async throws {
+        try await checkAccount(choice.item, expected: choice.user)
+        guard try await field(.passwordPurpose, in: choice.item).lowercased() == "password" else { throw Problem.noPassword }
+        // Setup needs the exit status only. Send the code directly to /dev/null.
+        _ = try await run(codeArguments(choice.item), discardOutput: true)
+    }
+
+    func read(_ factor: Factor, in item: OnePasswordItem, expected: String) async throws -> String {
+        try await checkAccount(item, expected: expected)
+        switch factor {
+        case .password: return try await field(.password, in: item)
+        case .code:
+            let data = try await run(codeArguments(item))
+            let digits = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
+            guard digits.utf8.count == 6, digits.utf8.allSatisfy({ (48...57).contains($0) }) else { throw Problem.noCode }
+            return digits
+        }
     }
 
     // Takes down a request that no longer matters.
     func cancel() {
-        lock.withLock {
-            cancelled = true
-            if process?.isRunning == true { process?.terminate() }
+        state.withLock {
+            $0.cancelled = true
+            if $0.process?.isRunning == true { $0.process?.terminate() }
         }
     }
 
-    private func run(_ arguments: [String]) async throws -> Data {
+    private func run(_ arguments: [String], discardOutput: Bool = false) async throws -> Data {
+        guard !state.withLock({ $0.cancelled }) else { throw Problem.declined }
+        if let simulate { return try await simulate(arguments, discardOutput) }
         guard let tool = Self.tool() else { throw Problem.missing }
         return try await withCheckedThrowingContinuation { done in
             DispatchQueue.global(qos: .userInitiated).async {
-                done.resume(with: Result { try self.launch(tool, arguments + ["--format", "json"]) })
+                done.resume(with: Result { try self.launch(tool, arguments, discardOutput: discardOutput) })
             }
         }
     }
 
-    private func launch(_ tool: URL, _ arguments: [String]) throws -> Data {
-        let process = Process(), output = Pipe(), errors = Pipe()
+    private func launch(_ tool: URL, _ arguments: [String], discardOutput: Bool) throws -> Data {
+        let process = Process(), output = discardOutput ? nil : Pipe(), errors = Pipe()
         process.executableURL = tool
         process.arguments = arguments
         // Leave out anything that could point the tool at another account or server.
         process.environment = ProcessInfo.processInfo.environment.filter { ["HOME", "USER", "LOGNAME", "TMPDIR"].contains($0.key) }
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
+        if let output { process.standardOutput = output }
+        else { process.standardOutput = FileHandle.nullDevice }
         process.standardError = errors
-        try lock.withLock {
-            guard !cancelled else { throw Problem.declined }
+        try state.withLock {
+            guard !$0.cancelled else { throw Problem.declined }
+            guard $0.process == nil else { throw Problem.failed }
             try process.run()
-            self.process = process
-            late = false
+            $0.process = process
+            $0.late = false
         }
         let limit = DispatchWorkItem {
-            self.lock.withLock { self.late = true }
-            process.terminate()
+            self.state.withLock {
+                guard $0.process === process, process.isRunning else { return }
+                $0.late = true
+                process.terminate()
+            }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 90, execute: limit)
         var complaint = Data()
         let reading = DispatchGroup()
         DispatchQueue.global().async(group: reading) { complaint = errors.fileHandleForReading.readDataToEndOfFile() }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
+        let data = output?.fileHandleForReading.readDataToEndOfFile() ?? Data()
         reading.wait()
         process.waitUntilExit()
         limit.cancel()
+        let late = try state.withLock {
+            $0.process = nil
+            guard !$0.cancelled else { throw Problem.declined }
+            return $0.late
+        }
         guard process.terminationStatus == 0 else {
-            throw lock.withLock({ late }) ? Problem.slow : Self.problem(String(decoding: complaint, as: UTF8.self))
+            throw late ? Problem.slow : Self.problem(String(decoding: complaint, as: UTF8.self))
         }
         return data
     }
@@ -145,6 +205,8 @@ final class OnePassword: LoginReader {
         if ["dismissed", "denied", "cancel"].contains(where: message.contains) { return .declined }
         if ["timeout", "timed out"].contains(where: message.contains) { return .slow }
         if ["not signed in", "no account", "connect", "integration"].contains(where: message.contains) { return .disconnected }
+        if ["one-time password", "otp field", "totp"].contains(where: message.contains) { return .noCode }
+        if message.contains("field") && message.contains("password") { return .noPassword }
         return .failed
     }
 
@@ -171,17 +233,5 @@ final class OnePassword: LoginReader {
             return Choice(item: OnePasswordItem(account: account, vault: item.vault.id, id: item.id),
                           title: item.title ?? "Google", user: user, vault: item.vault.name ?? "")
         }
-    }
-
-    static func credentials(_ data: Data) throws -> GoogleCredentials {
-        struct Item: Decodable {
-            struct Field: Decodable { let type: String?, purpose: String?, value: String?, totp: String? }
-            let fields: [Field]?
-        }
-        let fields = (try? JSONDecoder().decode(Item.self, from: data))?.fields ?? []
-        guard let user = fields.first(where: { $0.purpose == "USERNAME" })?.value.flatMap(Login.email),
-              let password = fields.first(where: { $0.purpose == "PASSWORD" })?.value, !password.isEmpty else { throw Problem.noPassword }
-        let code = fields.first { $0.type == "OTP" && $0.totp?.isEmpty == false }?.totp
-        return GoogleCredentials(account: user, password: password, code: code)
     }
 }

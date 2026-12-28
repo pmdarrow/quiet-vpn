@@ -2,8 +2,8 @@ import Foundation
 import os
 
 // Connection history, kept in ~/Library/Logs/QuietVPN.log and in macOS's log, which can drop entries
-// within hours. Log states, event names and site names only. Never sign-in links, tokens, certificates
-// or accounts: every message is stored as readable text.
+// within hours. Use fixed stages and error codes, never URL components, cookie metadata, account
+// names or external error text. Every message is stored as readable text.
 struct Log {
     private let system = Logger(subsystem: "me.pmdarrow.QuietVPN", category: "app")
     private let file: LogFile?

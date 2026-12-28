@@ -67,22 +67,36 @@ struct Login {
         return first.split(separator: "@", omittingEmptySubsequences: false)
     }
 
-    func trustedHost(_ url: URL?) -> String? {
+    static func httpsHost(_ url: URL?) -> String? {
         guard let url, url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
-              url.user == nil, url.password == nil,
-              let host = url.host(percentEncoded: true)?.lowercased(),
+              url.user == nil, url.password == nil else { return nil }
+        return url.host(percentEncoded: true)?.lowercased()
+    }
+
+    func trustedHost(_ url: URL?) -> String? {
+        guard let host = Self.httpsHost(url),
               host == tenant || host == "auth.openvpn.com" || host == "sso-backend.openvpn.com" ||
                   host == Self.googleHost else { return nil }
         return host
     }
 
-    // After a new sign-in, Google also signs you in to YouTube and its site for your country, one redirect
-    // each. Allow just those steps. They never count as a trusted page.
+    // Exact regional account hosts from https://www.google.com/supported_domains (2026-12-27).
+    // Keep this list local. Only accounts.google.com is trusted for account automation.
+    private static let regionalHosts = Set("""
+        ad ae al am as at az ba be bf bg bi bj bs bt by ca cat cd cf cg ch ci cl cm cn co.ao co.bw co.ck
+        co.cr co.id co.il co.in co.jp co.ke co.kr co.ls co.ma co.mz co.nz co.th co.tz co.ug co.uk co.uz
+        co.ve co.vi co.za co.zm co.zw com.af com.ag com.ar com.au com.bd com.bh com.bn com.bo com.br com.bz
+        com.co com.cu com.cy com.do com.ec com.eg com.et com.fj com.gh com.gi com.gt com.hk com.jm com.kh
+        com.kw com.lb com.ly com.mm com.mt com.mx com.my com.na com.ng com.ni com.np com.om com.pa com.pe
+        com.pg com.ph com.pk com.pr com.py com.qa com.sa com.sb com.sg com.sl com.sv com.tj com.tr com.tw
+        com.ua com.uy com.vc com.vn cv cz de dj dk dm dz ee es fi fm fr ga ge gg gl gm gr gy hn hr ht hu ie
+        im iq is it je jo kg ki kz la li lk lt lu lv md me mg mk ml mn mu mv mw ne nl no nr nu pl pn ps pt
+        ro rs ru rw sc se sh si sk sm sn so sr st td tg tl tm tn to tt vu ws
+        """.split(whereSeparator: \.isWhitespace).map { "accounts.google.\($0)" })
+
     static func isGoogleRelay(_ url: URL?) -> Bool {
-        guard let url, url.scheme?.lowercased() == "https", url.port == nil || url.port == 443,
-              url.user == nil, url.password == nil, url.path == "/accounts/SetSID",
-              let host = url.host(percentEncoded: true)?.lowercased() else { return false }
-        return host == "accounts.youtube.com" || host.wholeMatch(of: #/accounts\.google\.[a-z]{2,3}(\.[a-z]{2})?/#) != nil
+        guard let host = httpsHost(url), url?.path(percentEncoded: true) == "/accounts/SetSID" else { return false }
+        return host == "accounts.youtube.com" || regionalHosts.contains(host)
     }
 
     // The organization's own page that tells the gateway you have signed in.
@@ -113,15 +127,17 @@ struct Login {
         return URL(string: raw, encodingInvalidCharacters: false)
     }
 
-    // Scheme, host and any port, for the log. Never the path, parameters or credentials.
-    static func site(_ url: URL?) -> String {
-        guard let url else { return "none" }
-        let scheme = url.scheme?.lowercased() ?? "?"
-        guard let host = url.host(percentEncoded: true), !host.isEmpty else { return scheme + ":" }
-        return "\(scheme)://\(host.lowercased())" + (url.port.map { ":\($0)" } ?? "")
+    // Only fixed labels go to either log. Even the hostname can identify the organization.
+    func logStage(_ url: URL?) -> String {
+        if Self.isGoogleRelay(url) { return "Google relay" }
+        guard let host = trustedHost(url) else { return "untrusted" }
+        switch host {
+        case Self.googleHost: return "Google"
+        case "auth.openvpn.com": return "CloudConnexa authentication"
+        case "sso-backend.openvpn.com": return "CloudConnexa SSO"
+        default: return isConnectPage(url) ? "VPN callback" : "VPN portal"
+        }
     }
-
-    static func site(message: String) -> String { site(link(in: message)) }
 
     init?(message: String, profile: Data) {
         guard let url = Self.link(in: message) else { return nil }

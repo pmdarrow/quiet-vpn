@@ -368,7 +368,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             session = current
             show("Connecting…", busy: true)
             current.start(profile, config: config)
-        } catch { problem(error.localizedDescription) }
+        } catch { problem((error as? ProfileError)?.errorDescription ?? "Could not read the VPN profile") }
     }
 
     private func scheduleRetry(_ issue: TunnelIssue = .network) {

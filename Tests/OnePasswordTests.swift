@@ -17,20 +17,11 @@ func testOnePassword() {
     check(found.map(\.item.id) == ["i1", "i2"] && found.map(\.user) == ["user@example.com", "b@example.com"], "offer only Google logins")
     check(found[0].item == OnePasswordItem(account: "A1", vault: "v1", id: "i1") && found[0].vault == "Private", "where the login is")
 
-    func item(_ user: String, _ password: String, _ code: String?) -> Data {
-        let code = code.map { #",{"id":"T","type":"OTP","label":"one-time password","value":"otpauth://x","totp":"\#($0)"}"# } ?? ""
-        return Data(#"{"id":"i1","fields":[{"id":"username","type":"STRING","purpose":"USERNAME","value":"\#(user)"},{"id":"password","type":"CONCEALED","purpose":"PASSWORD","value":"\#(password)"},{"id":"n","type":"STRING","purpose":"NOTES"}\#(code)]}"#.utf8)
-    }
-    let read = try! OnePassword.credentials(item("User@Example.com", "p w", "123456"))
-    check(read.account == "user@example.com" && read.password == "p w" && read.code == "123456" && read.codeIsFresh, "read a login")
-    let plain = try! OnePassword.credentials(item("user@example.com", "p", nil))
-    check(plain.code == nil && !plain.codeIsFresh, "a login without a code")
-    for bad in [item("", "p", nil), item("user@example.com", "", nil), Data("{}".utf8), Data()] {
-        check((try? OnePassword.credentials(bad)) == nil, "refuse an incomplete login")
-    }
+    testOnePasswordCommands(found[0])
     for (text, kind) in [("[ERROR] authorization prompt dismissed, please try again", OnePassword.Problem.declined),
                          ("[ERROR] authorization timeout", .slow), ("[ERROR] account is not signed in", .disconnected),
-                         ("[ERROR] connecting to desktop app: not running", .disconnected), ("[ERROR] \"x\" isn't an item", .failed)] {
+                         ("[ERROR] connecting to desktop app: not running", .disconnected), ("[ERROR] \"x\" isn't an item", .failed),
+                         ("[ERROR] no one-time password field", .noCode), ("[ERROR] field password missing", .noPassword)] {
         check(OnePassword.problem(text) == kind, "1Password error: \(text)")
     }
     let suite = "me.pmdarrow.QuietVPN.OnePasswordTests", store = UserDefaults(suiteName: suite)!
@@ -39,8 +30,79 @@ func testOnePassword() {
     OnePasswordItem.delete(store)
     check(OnePasswordItem.saved(store) == nil, "forget the chosen item")
     store.removePersistentDomain(forName: suite)
-    testOnePasswordPages(found[0].item, read)
+    testOnePasswordPages(found[0].item)
     testSignInChoice()
+}
+
+// Exercise the CLI boundary without opening a vault. No command may return an entire login.
+private func testOnePasswordCommands(_ choice: OnePassword.Choice) {
+    @MainActor final class Replies {
+        var name = "User@example.com", password = " p w \n", digits = "012345\n", purpose = "PASSWORD"
+    }
+    let user = ["read", "op://v1/i1/username", "--account", "A1", "--no-newline"]
+    let purpose = ["read", "op://v1/i1/password?attribute=purpose", "--account", "A1", "--no-newline"]
+    let password = ["read", "op://v1/i1/password", "--account", "A1", "--no-newline"]
+    let code = ["item", "get", "i1", "--vault", "v1", "--account", "A1", "--otp"]
+    var complete = false
+    Task { @MainActor in
+        defer { complete = true }
+        var calls = [[String]](), discarded = [Bool]()
+        let replies = Replies()
+        let reader = OnePassword { args, discard in
+            calls.append(args)
+            discarded.append(discard)
+            if args == user { return Data(replies.name.utf8) }
+            if args == purpose { return Data(replies.purpose.utf8) }
+            if args == password { return Data(replies.password.utf8) }
+            if args == code { return discard ? Data() : Data(replies.digits.utf8) }
+            fatalError("Unexpected 1Password command")
+        }
+        let item = choice.item
+        func read(_ factor: OnePassword.Factor) async -> String? {
+            calls = []
+            discarded = []
+            return try? await reader.read(factor, in: item, expected: choice.user)
+        }
+        do { try await reader.validate(choice) } catch { fatalError("Setup validation failed") }
+        check(calls == [user, purpose, code] && discarded == [false, false, true], "setup receives neither password nor code")
+        for invalid in ["", "NOTES"] {
+            calls = []
+            replies.purpose = invalid
+            let valid: Void? = try? await reader.validate(choice)
+            check(valid == nil && calls == [user, purpose], "stop when password metadata is missing or unexpected")
+        }
+        replies.purpose = "PASSWORD"
+        check(await read(.password) == replies.password, "preserve password whitespace")
+        check(calls == [user, password] && discarded == [false, false], "password step never asks for a code")
+        check(await read(.code) == "012345", "preserve leading zero")
+        check(calls == [user, code] && discarded == [false, false], "code step never asks for a password or OTP seed")
+        for bad in ["", "not a code", "123456\nmore", "1234567"] {
+            replies.digits = bad
+            check(await read(.code) == nil, "reject malformed code without a fallback")
+        }
+        replies.password = ""
+        check(await read(.password) == nil, "reject an empty password")
+        replies.name = "different@example.com"
+        calls = []
+        let valid: Void? = try? await reader.validate(choice)
+        check(valid == nil && calls == [user], "ignore a stale login summary during setup")
+        for factor in [OnePassword.Factor.password, .code] {
+            let result = await read(factor)
+            check(result == nil && calls == [user], "account mismatch stops before a secret is read")
+        }
+        calls = []
+        for bad in ["", "../other", "id?attribute=value", "--help", "bad#field"] {
+            let invalid = OnePasswordItem(account: item.account, vault: item.vault, id: bad)
+            let result = try? await reader.read(.code, in: invalid, expected: choice.user)
+            check(result == nil && calls.isEmpty, "reject malformed item ID before launching the CLI")
+        }
+        reader.cancel()
+        let result = await read(.password)
+        check(result == nil && calls.isEmpty, "no additional commands after cancellation")
+    }
+    let end = Date(timeIntervalSinceNow: 5)
+    while !complete && Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
+    check(complete, "CLI checks completed")
 }
 
 // Clicks through the real dialog, with 1Password's answers made up.
@@ -63,11 +125,11 @@ private func testSignInChoice() {
             if let problem = problems[account.id] { throw problem }
             return logins[account.id] ?? []
         }
-        func read(_ item: OnePasswordItem) async throws -> GoogleCredentials {
+        func validate(_ choice: OnePassword.Choice) async throws {
+            let item = choice.item
             reads.append(item.id)
             if let problem = unreadable[item.id] { throw problem }
-            let user = logins.values.joined().first { $0.item == item }!.user
-            return GoogleCredentials(account: user, password: "p", code: noCode.contains(item.id) ? nil : "123456")
+            if noCode.contains(item.id) { throw Problem.noCode }
         }
         func cancel() { cancelled = true }
     }
@@ -144,7 +206,7 @@ private func testSignInChoice() {
         check(dialog.window.level == .floating, "stay in front of other apps")
         dialog.proceed()
         check(dialog.outcome == .ready && dialog.saved == "h2", "find the login in the second account without asking")
-        check(reader.approvals == ["work", "home"] && Set(reader.reads) == ["h2"], "start with the likeliest account and read only your login")
+        check(reader.approvals == ["work", "home"] && reader.reads == ["h2"], "validate only the matching login once")
         check(dialog.seen.contains("Checking work.1password.com…")
                 && dialog.seen.contains("Not in work.1password.com. Checking my.1password.com, which needs its own approval…"), "say why it asks again")
         check(!dialog.seen.contains { $0.contains("team@") || $0.contains("ads@") }, "never show other people's logins")
@@ -352,7 +414,7 @@ private func testSignInChoice() {
 private func mineItem() -> OnePasswordItem { .init(account: "work", vault: "v", id: "w1") }
 
 // The whole hidden sign-in, on pages built like Google's.
-private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCredentials) {
+private func testOnePasswordPages(_ item: OnePasswordItem) {
     let profile = Data("# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@my-team.openvpn.com".utf8)
     let previous = SignInWindow.remembered
     SignInWindow.remember("user@example.com")
@@ -378,11 +440,18 @@ private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCreden
         document.getElementById('box').innerHTML = "<input type=password name=Passwd><div id=passwordNext><button onclick='password()'>Next</button></div><button onclick='wrong()'>Try another way</button>";
         </script>
         """ }
-    func start(_ shown: String, _ result: @escaping () throws -> GoogleCredentials) -> Case {
+    func start(_ shown: String, _ user: @escaping () throws -> String) -> Case {
         let made = Case()
         let start = Login(message: "OPEN_URL:https://accounts.google.com/v3/signin/challenge/pwd", profile: profile)!
+        let reader = OnePassword { [unowned made] args, _ in
+            made.reads += 1
+            if args[1].hasSuffix("/username") { return Data(try user().utf8) }
+            if args[1].hasSuffix("/password") { return Data("p w".utf8) }
+            if args.last == "--otp" { return Data("123456\n".utf8) }
+            fatalError("Unexpected sign-in command")
+        }
         made.window = SignInWindow(login: start, store: .nonPersistent(), passkey: nil, item: item,
-                                   readItem: { [unowned made] _ in made.reads += 1; return try result() }) { [unowned made] view, url in
+                                   onePassword: reader) { [unowned made] view, url in
             made.view = view
             view.loadSimulatedRequest(URLRequest(url: url), responseHTML: page(shown))
         }
@@ -390,10 +459,10 @@ private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCreden
         made.window.load(visible: false)
         return made
     }
-    let good = start("user@example.com") { login }
+    let good = start("user@example.com") { "user@example.com" }
     let declined = start("user@example.com") { throw OnePassword.Problem.declined }
-    let other = start("someone@example.com") { login }
-    let mixed = start("user@example.com") { GoogleCredentials(account: "b@example.com", password: "p", code: "1") }
+    let other = start("someone@example.com") { "user@example.com" }
+    let mixed = start("user@example.com") { "b@example.com" }
     let end = Date(timeIntervalSinceNow: 15)
     while Date() < end, good.title.isEmpty || ![declined, other, mixed].allSatisfy({ $0.window.isVisible }) {
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
@@ -404,11 +473,11 @@ private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCreden
           "keep Google's page running in a window you can't see")
     check(declined.view.window?.alphaValue == 1 && declined.view.window?.ignoresMouseEvents == false
             && declined.view.window?.canBecomeKey == true, "a window that needs you can be seen and used")
-    check(!good.window.isVisible && good.reads == 1, "stay hidden and ask 1Password once")
+    check(!good.window.isVisible && good.reads == 4, "check the account and read just one field per step")
     check(good.calls.first == "1Password" && good.calls.last == .some(nil), "say when 1Password is waiting")
     check(declined.window.isVisible && declined.reads == 1, "show the page when 1Password declines")
-    check(other.window.isVisible, "never answer for another account on the page")
-    check(mixed.window.isVisible, "never answer with another account's login")
+    check(other.window.isVisible && other.reads == 0, "never ask 1Password for another account on the page")
+    check(mixed.window.isVisible && mixed.reads == 1, "never read secrets from another account's login")
     for item in [declined, other, mixed] { check(item.title.isEmpty, "nothing filled in") }
     for item in [good, declined, other, mixed] { item.window.finish() }
 }

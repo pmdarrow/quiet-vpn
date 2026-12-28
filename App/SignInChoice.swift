@@ -247,7 +247,12 @@ final class SignInChoice: NSObject, NSWindowDelegate {
             guard window.isVisible else { return }
             if account != nil, !found.isEmpty { break }
         }
-        if found.count == 1 { try await use(found[0]); return }
+        if found.count == 1 {
+            // With an expected account, usable(in:) already validated this exact choice.
+            if account == nil { try await reader.validate(found[0]) }
+            save(found[0])
+            return
+        }
         guard found.isEmpty else { ask(found); return }
         failed(problem ?? account.map {
             "1Password has no Google login for \($0). Check that the item's username is that address and its website is google.com."
@@ -261,7 +266,7 @@ final class SignInChoice: NSObject, NSWindowDelegate {
         var complete = [OnePassword.Choice](), problem: Error?
         for login in logins where login.user == account {
             do {
-                guard try await reader.read(login.item).code != nil else { throw OnePassword.Problem.noCode }
+                try await reader.validate(login)
                 complete.append(login)
             } catch { problem = problem ?? error }
         }
@@ -284,14 +289,17 @@ final class SignInChoice: NSObject, NSWindowDelegate {
         show()
     }
 
-    // Read it once now, so a missing password or code shows up here rather than in the middle of a sign-in.
+    // Check the user's selection again in case the item changed while the picker was open.
     @MainActor private func use(_ choice: OnePassword.Choice) async throws {
-        let credentials = try await reader.read(choice.item)
-        guard credentials.code != nil else { throw OnePassword.Problem.noCode }
+        try await reader.validate(choice)
+        save(choice)
+    }
+
+    @MainActor private func save(_ choice: OnePassword.Choice) {
         guard window.isVisible else { return }
         choice.item.save()
         GoogleMethod.onePassword.use()
-        SignInWindow.remember(credentials.account)
+        SignInWindow.remember(choice.user)
         finish(.ready)
     }
 
