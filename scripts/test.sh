@@ -22,7 +22,7 @@ xcrun clang -mmacosx-version-min=26.0 -Wall -Wextra -c Helper/UTun.c -o .build/U
 xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macosx26.0" -module-cache-path .build/Modules \
     -import-objc-header Tests/Bridge.h Shared/*.swift Helper/Tunnel.swift Helper/Service.swift \
     App/TunnelLink.swift App/DevicePosture.swift App/ConnectProfiles.swift App/Profile.swift App/Settings.swift App/Uptime.swift \
-    App/SignInWindow.swift App/Passkey.swift App/PasskeySetup.swift App/OnePassword.swift App/SignInChoice.swift App/Icon.swift App/Log.swift Tests/*.swift \
+    App/SignInWindow.swift App/GoogleMethod.swift App/Passkey.swift App/PasskeySetup.swift App/OnePassword.swift App/SignInChoice.swift App/Icon.swift App/Log.swift Tests/*.swift \
     .build/UTun.o "${core[@]}" -lc++ -o .build/Tests
 codesign --force --sign - --options runtime --identifier me.pmdarrow.QuietVPN.Tests .build/Tests
 .build/Tests "$@"

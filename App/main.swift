@@ -284,7 +284,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // One window at a time, so connecting again returns to a setup you already started.
         if let passkeySetup { passkeySetup.show(); return }
         if let signInChoice { signInChoice.show(); return }
-        let choice = SignInChoice(offered: connectAfterChoice)
+        let choice = SignInChoice(offered: connectAfterChoice, account: expectedAccount)
         signInChoice = choice
         choice.onChoose = { [weak self] outcome in
             guard let self else { return }
@@ -301,8 +301,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         choice.show()
     }
 
+    private var expectedAccount: String? {
+        SignInWindow.remembered ?? Profile.read().flatMap { try? $0.load() }.flatMap(Login.account)
+    }
+
     private func openPasskeySetup() {
-        let setup = PasskeySetup()
+        let setup = PasskeySetup(expected: expectedAccount)
         passkeySetup = setup
         setup.onClose = { [weak self] made in
             guard let self else { return }
@@ -345,6 +349,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func connect() {
         log.notice("Connect requested")
+        // Google is already waiting for this choice, so another attempt would only stop at the same place.
+        if connectAfterChoice, signInChoice != nil || passkeySetup != nil { openSignInChoice(offered: true); return }
         choicePostponed = false
         enabled = true
         backoff.reset()

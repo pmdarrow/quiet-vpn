@@ -21,23 +21,34 @@ struct GoogleCredentials {
     var codeIsFresh: Bool { code != nil && Date().timeIntervalSince(read) < 20 }
 }
 
+// What the sign-in choice needs from 1Password, so tests can stand in for it.
+protocol LoginReader: AnyObject {
+    func accounts() async throws -> [OnePassword.Account]
+    func choices(in account: OnePassword.Account) async throws -> [OnePassword.Choice]
+    func read(_ item: OnePasswordItem) async throws -> GoogleCredentials
+    func cancel()
+}
+
 // Reads one item through 1Password's command-line tool. 1Password asks you to approve, and nothing read is
 // kept, written down or logged. QuietVPN never changes anything in 1Password.
-final class OnePassword {
+final class OnePassword: LoginReader {
     enum Problem: Error, CustomStringConvertible {
-        case missing, disconnected, declined, slow, noLogin, noPassword, noCode, failed
+        case missing, disconnected, declined, slow, noPassword, noCode, failed
         var description: String {
             switch self {
             case .missing: "1Password's command-line tool isn't installed."
             case .disconnected: "1Password's app isn't connected to its command-line tool. In 1Password, open Settings > Developer and turn on “Integrate with 1Password CLI”."
             case .declined: "The request wasn't approved in 1Password."
             case .slow: "1Password didn't answer in time."
-            case .noLogin: "1Password has no login with an email address for google.com."
             case .noPassword: "That item has no email address or password."
             case .noCode: "That item has no one-time password. Add one in 1Password so QuietVPN can answer Google's 2FA."
             case .failed: "1Password couldn't open that item."
             }
         }
+    }
+
+    struct Account: Equatable {
+        let id: String, email: String, address: String
     }
 
     struct Choice: Equatable {
@@ -62,20 +73,16 @@ final class OnePassword {
         }
     }
 
-    // Google logins you can choose from, in every account the 1Password app is signed in to.
-    // Stop at the account you're known to use, since 1Password may ask about each one separately.
-    func choices(preferring user: String?) async throws -> [Choice] {
+    // The accounts the 1Password app is signed in to. Listing them doesn't unlock anything.
+    func accounts() async throws -> [Account] {
         let accounts = try Self.accounts(try await run(["account", "list"]))
         guard !accounts.isEmpty else { throw Problem.disconnected }
-        var found = [Choice](), problem: Error?
-        for account in accounts {
-            do { found += try Self.choices(try await run(["item", "list", "--categories", "Login", "--account", account]), account: account) }
-            catch { problem = error }
-            if let user, found.contains(where: { $0.user == user }) { break }
-        }
-        // One account may be locked or declined while another has the login.
-        if found.isEmpty { throw problem ?? Problem.noLogin }
-        return found
+        return accounts
+    }
+
+    // Google logins in one account. 1Password asks you to approve each account separately.
+    func choices(in account: Account) async throws -> [Choice] {
+        try Self.choices(try await run(["item", "list", "--categories", "Login", "--account", account.id]), account: account.id)
     }
 
     func read(_ item: OnePasswordItem) async throws -> GoogleCredentials {
@@ -141,9 +148,11 @@ final class OnePassword {
         return .failed
     }
 
-    static func accounts(_ data: Data) throws -> [String] {
-        struct Account: Decodable { let account_uuid: String }
-        return try JSONDecoder().decode([Account].self, from: data).map(\.account_uuid)
+    static func accounts(_ data: Data) throws -> [Account] {
+        struct Item: Decodable { let account_uuid: String, email: String?, url: String? }
+        return try JSONDecoder().decode([Item].self, from: data).map {
+            Account(id: $0.account_uuid, email: $0.email ?? "", address: $0.url ?? "")
+        }
     }
 
     static func choices(_ data: Data, account: String) throws -> [Choice] {

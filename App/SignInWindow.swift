@@ -61,7 +61,7 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
 
     // Tests replace the cookie store, the stall time, how Google is answered and how a page is opened.
     init(login: Login, store: WKWebsiteDataStore = .default(), stall: TimeInterval = SignInWindow.stall,
-         passkey: Passkey? = .saved(), authenticator: PasskeyAuthenticator? = nil,
+         passkey: Passkey? = GoogleMethod.current() == .passkey ? .saved() : nil, authenticator: PasskeyAuthenticator? = nil,
          item: OnePasswordItem? = .saved(), readItem: ((OnePasswordItem) async throws -> GoogleCredentials)? = nil,
          open: @escaping (WKWebView, URL) -> Void = { $0.load(URLRequest(url: $1)) }) {
         self.login = login
@@ -265,14 +265,16 @@ final class SignInWindow: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         const last = step === 'pwd' ? '#identifierId' : 'input[name=Passwd], #identifierId';
         if ([...document.querySelectorAll(last)].some(drawn)) return 'waiting';
         const tried = globalThis.quietvpnTried ??= {};
-        // The next page's choices can take a moment to arrive.
-        if ((tried[step] = (tried[step] ?? 0) + 1) > 10) return 'needs';
-        if (tried['clicked ' + step]) return 'waiting';
+        // The next page's choices can take a moment to arrive, and a click can be lost while they do.
+        const now = tried[step] ??= { checks: 0, clicks: 0, last: 0 };
+        if (++now.checks > 16) return 'needs';
+        if (now.clicks >= 3 || Date.now() - now.last < 2000) return 'waiting';
         const choice = step === 'selection' ? [...document.querySelectorAll(`[data-challengetype="${passkey ? 53 : 6}"]`)].find(drawn)
           : [...document.querySelectorAll('button')].filter(e => drawn(e) && e.textContent.trim().toLowerCase()
             === (passkey && step === 'pk/presend' ? 'continue' : 'try another way')).pop();
         if (!choice) return 'waiting';
-        tried['clicked ' + step] = true;
+        now.clicks++;
+        now.last = Date.now();
         choice.click();
         return 'another way';
       }

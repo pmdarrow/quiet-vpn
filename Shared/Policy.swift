@@ -43,13 +43,7 @@ struct Login {
     // Trust only the single tenant label from the local profile, never a wildcard
     // or a tenant chosen by a redirect or by the gateway's sign-in URL.
     private static func tenantHost(in profile: Data) -> String? {
-        let prefix = "# OVPN_FRIENDLY_PROFILE_NAME="
-        let lines = profile.split { $0 == 10 || $0 == 13 }
-        guard let line = lines.first(where: { $0.starts(with: prefix.utf8) }),
-              let name = String(bytes: line.dropFirst(prefix.utf8.count), encoding: .utf8),
-              let first = name.split(whereSeparator: \.isWhitespace).first,
-              let host = first.split(separator: "@", omittingEmptySubsequences: false).last?.lowercased()
-        else { return nil }
+        guard let host = profileName(in: profile)?.last?.lowercased() else { return nil }
         let suffix = ".openvpn.com"
         guard host.hasSuffix(suffix) else { return nil }
         let label = host.dropLast(suffix.count)
@@ -57,6 +51,20 @@ struct Login {
               label.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") })
         else { return nil }
         return host
+    }
+
+    // The user the profile was made for, which is usually the Google account too. Only a suggestion.
+    static func account(in profile: Data) -> String? {
+        profileName(in: profile).flatMap { email($0.dropLast().joined(separator: "@")) }
+    }
+
+    private static func profileName(in profile: Data) -> [Substring]? {
+        let prefix = "# OVPN_FRIENDLY_PROFILE_NAME="
+        let lines = profile.split { $0 == 10 || $0 == 13 }
+        guard let line = lines.first(where: { $0.starts(with: prefix.utf8) }),
+              let name = String(bytes: line.dropFirst(prefix.utf8.count), encoding: .utf8),
+              let first = name.split(whereSeparator: \.isWhitespace).first else { return nil }
+        return first.split(separator: "@", omittingEmptySubsequences: false)
     }
 
     func trustedHost(_ url: URL?) -> String? {

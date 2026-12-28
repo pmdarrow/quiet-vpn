@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import LocalAuthentication
@@ -164,6 +165,7 @@ private func testPasskeyPages(_ passkey: Passkey, key: P256.Signing.PublicKey, c
     check(detour.title == "signed" && !detour.window.isVisible, "ask for the passkey when Google wants the password")
     check(declined.title == "NotAllowedError" && declined.window.isVisible, "declining shows the sign-in page")
     check(other.title == "refused" && other.calls.isEmpty, "other pages can't use the passkey")
+    testPasskeySetupButtons()
     check(Login(message: "OPEN_URL:" + PasskeySetup.page.absoluteString, profile: profile) == nil, "the VPN sign-in never opens the settings page")
     check(without.title == "absent", "no passkey support until one is set up")
     for item in [good, declined, detour, other, without] { item.window.finish() }
@@ -201,4 +203,17 @@ private func testPasskeyPages(_ passkey: Passkey, key: P256.Signing.PublicKey, c
     """)
     wait { !(view.title ?? "").isEmpty }
     check(view.title == "public-key -7 164 true true", "a page can add the passkey")
+}
+
+// Both buttons sit above Google's page, and Done waits for the passkey.
+private func testPasskeySetupButtons() {
+    let before = Set(NSApplication.shared.windows), setup = PasskeySetup(expected: nil)
+    let content = NSApplication.shared.windows.first { !before.contains($0) }!.contentView!
+    content.layoutSubtreeIfNeeded()
+    func all(_ view: NSView) -> [NSView] { view is WKWebView ? [view] : [view] + view.subviews.flatMap(all) }
+    let views = all(content), page = views.first { $0 is WKWebView }!
+    func top(_ view: NSView) -> CGFloat { view.convert(view.bounds, to: content).minY }
+    let back = views.first { ($0 as? NSButton)?.title == "Back" }!, done = views.first { ($0 as? NSButton)?.title == "Done" }!
+    check(!back.isHidden && done.isHidden && top(back) >= page.frame.maxY && page.frame.minY == 0, "setup buttons above the page")
+    withExtendedLifetime(setup) {}
 }

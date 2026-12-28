@@ -12,15 +12,18 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
     private let presence = Presence()
     private let webView: WKWebView
     private let window: NSWindow
+    private let expected: String?
     private var account: String?
     private var busy = false
     private var made = false
-    private let hint = NSTextField(wrappingLabelWithString: "")
+    private let hint = NSTextField(labelWithString: "")
     private let back = NSButton(title: "Back", target: nil, action: nil)
     private let done = NSButton(title: "Done", target: nil, action: nil)
     private var typing: Timer?
 
-    init(store: WKWebsiteDataStore = .nonPersistent()) {
+    // `expected` is the account to fill in for you, from an earlier sign-in or the VPN profile.
+    init(expected: String?, store: WKWebsiteDataStore = .nonPersistent()) {
+        self.expected = expected
         let config = WKWebViewConfiguration()
         config.websiteDataStore = store
         config.applicationNameForUserAgent = SignInWindow.browser
@@ -41,14 +44,14 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         webView.configuration.userContentController.add(WeakHandler(self), contentWorld: .defaultClient, name: "account")
     }
 
-    // Google's page doesn't say who wants the sign-in, so QuietVPN introduces itself above it.
+    // Google's page doesn't say who wants the sign-in, so QuietVPN introduces itself above it. The buttons are
+    // up here too, since below the page they look like part of it.
     private func layOut() {
         let pair = AccountLink(size: 32)
         let title = NSTextField(labelWithString: "Set up a passkey for QuietVPN")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
         hint.stringValue = "Sign in to Google, then press Create a passkey."
         hint.textColor = .secondaryLabelColor
-        hint.isSelectable = false
         let text = NSStackView(views: [title, hint])
         text.orientation = .vertical
         text.alignment = .leading
@@ -58,35 +61,42 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
             button.target = window
             button.action = #selector(NSWindow.performClose(_:))
         }
-        done.isEnabled = false
-        let buttons = NSStackView(views: [back, NSView(), done])
-        let above = NSBox(), below = NSBox()
+        back.image = NSImage(systemSymbolName: "chevron.backward", accessibilityDescription: nil)
+        back.imagePosition = .imageLeading
+        // There's nothing to finish until Google has the passkey.
+        done.isHidden = true
+        let header = NSStackView(views: [back, pair, text, NSView(), done])
+        header.spacing = 14
+        header.setCustomSpacing(18, after: back)
+        for button in [back, done] { button.setContentCompressionResistancePriority(.required, for: .horizontal) }
+        let line = NSBox()
         let content = NSView()
-        for line in [above, below] { line.boxType = .separator }
-        for view in [pair, text, above, webView, below, buttons] {
+        line.boxType = .separator
+        for view in [header, line, webView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
-        for view in [above, webView, below] {
+        for view in [line, webView] {
             view.leadingAnchor.constraint(equalTo: content.leadingAnchor).isActive = true
             view.trailingAnchor.constraint(equalTo: content.trailingAnchor).isActive = true
         }
         NSLayoutConstraint.activate([
-            pair.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            pair.centerYAnchor.constraint(equalTo: text.centerYAnchor),
-            text.leadingAnchor.constraint(equalTo: pair.trailingAnchor, constant: 14),
-            text.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
-            text.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            above.topAnchor.constraint(equalTo: text.bottomAnchor, constant: 12),
-            webView.topAnchor.constraint(equalTo: above.bottomAnchor),
-            webView.bottomAnchor.constraint(equalTo: below.topAnchor),
-            below.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -12),
-            buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            header.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            header.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            line.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            webView.topAnchor.constraint(equalTo: line.bottomAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
         ])
         window.contentView = content
-        window.contentMinSize = NSSize(width: 520, height: 400)
+        window.contentMinSize = NSSize(width: 540, height: 400)
+    }
+
+    private func finish() {
+        hint.stringValue = "Press Done once Google says it was created."
+        back.isHidden = true
+        done.isHidden = false
+        done.keyEquivalent = "\r"
     }
 
     func show() {
@@ -107,9 +117,9 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
         window.orderFrontRegardless()
     }
 
-    // Save you typing the account QuietVPN already remembers.
+    // Save you typing the account QuietVPN already knows.
     private func enterAccount() {
-        guard let account = SignInWindow.remembered, webView.url?.host == Login.googleHost else { return }
+        guard let account = expected, webView.url?.host == Login.googleHost else { return }
         webView.callAsyncJavaScript("""
           if (location.origin !== 'https://\(Login.googleHost)') return null;
           const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
@@ -173,14 +183,11 @@ final class PasskeySetup: NSObject, WKNavigationDelegate, WKUIDelegate, WKScript
                 }
                 let (passkey, reply) = try await authenticator.create(body, host: host, existing: .saved())
                 passkey.save()
-                OnePasswordItem.delete()
+                GoogleMethod.passkey.use()
                 if let account { SignInWindow.remember(account) }
                 log.notice("Made a passkey for Google")
                 made = true
-                hint.stringValue = "When Google says the passkey was created, press Done."
-                back.isHidden = true
-                done.isEnabled = true
-                done.keyEquivalent = "\r"
+                finish()
                 replyHandler(reply, nil)
             } catch {
                 log.notice("Didn't \(trying ? "try the" : "make a") passkey: \(PasskeyAuthenticator.reason(error))")

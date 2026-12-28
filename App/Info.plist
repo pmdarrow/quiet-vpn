@@ -26,5 +26,7 @@
 	<true/>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAppDataUsageDescription</key>
+	<string>QuietVPN needs this to reach the 1Password app. 1Password still asks you before it shares your Google login.</string>
 </dict>
 </plist>

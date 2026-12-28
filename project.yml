@@ -28,6 +28,7 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         LSMultipleInstancesProhibited: true
         LSMinimumSystemVersion: "$(MACOSX_DEPLOYMENT_TARGET)"
+        NSAppDataUsageDescription: QuietVPN needs this to reach the 1Password app. 1Password still asks you before it shares your Google login.
     dependencies:
       - target: QuietVPNHelper
         embed: false

@@ -133,6 +133,11 @@ func testConfirmAccount() {
 
 func testSignIn() {
     let profile = Data("client\r\n# OVPN_FRIENDLY_PROFILE_NAME=user@example.com@My-Team.openvpn.com [Region (City)]\r\n".utf8)
+    for (name, account) in [("User@Example.com@my-team.openvpn.com [Region]", "user@example.com"), ("someone@my-team.openvpn.com", nil),
+                            ("my-team.openvpn.com", nil), ("a@b@example.com@my-team.openvpn.com", nil)] as [(String, String?)] {
+        check(Login.account(in: Data("# OVPN_FRIENDLY_PROFILE_NAME=\(name)\n".utf8)) == account, "account in the profile name \(name)")
+    }
+    check(Login.account(in: Data("client\n".utf8)) == nil, "no account without a profile name")
     let start = "https://my-team.openvpn.com/sign-in?nonce=123%20example"
     for prefix in ["WEB_AUTH::", "WEB_AUTH:external:", "OPEN_URL:"] {
         check(Login(message: prefix + start, profile: profile)?.url.absoluteString == start, "auth URL roundtrip")

@@ -1,9 +1,10 @@
-import Foundation
+import AppKit
 import WebKit
 
 func testOnePassword() {
     // Shapes copied from the command-line tool, with made-up values.
-    check(try! OnePassword.accounts(Data(#"[{"url":"my.1password.com","email":"a@b.c","user_uuid":"U","account_uuid":"A1"},{"account_uuid":"A2"}]"#.utf8)) == ["A1", "A2"], "1Password accounts")
+    check(try! OnePassword.accounts(Data(#"[{"url":"my.1password.com","email":"a@b.c","user_uuid":"U","account_uuid":"A1"},{"account_uuid":"A2"}]"#.utf8))
+            == [.init(id: "A1", email: "a@b.c", address: "my.1password.com"), .init(id: "A2", email: "", address: "")], "1Password accounts")
     let list = """
     [{"id":"i1","title":"Work","vault":{"id":"v1","name":"Private"},"urls":[{"primary":true,"href":"https://accounts.google.com/x"}],"additional_information":"User@Example.com"},
      {"id":"i2","title":"No scheme","vault":{"id":"v1"},"urls":[{"href":"google.com"}],"additional_information":"b@example.com"},
@@ -39,7 +40,316 @@ func testOnePassword() {
     check(OnePasswordItem.saved(store) == nil, "forget the chosen item")
     store.removePersistentDomain(forName: suite)
     testOnePasswordPages(found[0].item, read)
+    testSignInChoice()
 }
+
+// Clicks through the real dialog, with 1Password's answers made up.
+private func testSignInChoice() {
+    typealias Problem = OnePassword.Problem
+    final class Reader: LoginReader {
+        let names: [OnePassword.Account]
+        var logins = [String: [OnePassword.Choice]](), problems = [String: Problem](), unreadable = [String: Problem]()
+        var noCode = Set<String>(), approvals = [String](), reads = [String](), listing: Problem?, cancelled = false
+        var pause = 0.0, onAsk: (() -> Void)?
+        init(_ names: [OnePassword.Account]) { self.names = names }
+        func accounts() async throws -> [OnePassword.Account] {
+            if let listing { throw listing }
+            return names
+        }
+        func choices(in account: OnePassword.Account) async throws -> [OnePassword.Choice] {
+            await MainActor.run { approvals.append(account.id); onAsk?() }
+            if pause > 0 { try? await Task.sleep(for: .seconds(pause)) }
+            if cancelled { throw Problem.declined }
+            if let problem = problems[account.id] { throw problem }
+            return logins[account.id] ?? []
+        }
+        func read(_ item: OnePasswordItem) async throws -> GoogleCredentials {
+            reads.append(item.id)
+            if let problem = unreadable[item.id] { throw problem }
+            let user = logins.values.joined().first { $0.item == item }!.user
+            return GoogleCredentials(account: user, password: "p", code: noCode.contains(item.id) ? nil : "123456")
+        }
+        func cancel() { cancelled = true }
+    }
+    func login(_ account: String, _ id: String, _ user: String, _ title: String = "Google") -> OnePassword.Choice {
+        .init(item: .init(account: account, vault: "v", id: id), title: title, user: user, vault: "Work")
+    }
+    let store = UserDefaults.standard, previous = SignInWindow.remembered, oldItem = OnePasswordItem.saved(store), oldKey = Passkey.saved(store)
+    let oldMethod = GoogleMethod.current()
+    defer {
+        if let previous { SignInWindow.remember(previous) } else { SignInWindow.forget() }
+        if let oldItem { oldItem.save(store) } else { OnePasswordItem.delete(store) }
+        if let oldKey { oldKey.save(store) } else { Passkey.delete(store) }
+        oldMethod?.use()
+    }
+    final class Dialog {
+        let choice: SignInChoice, window: NSWindow
+        var outcome: SignInChoice.Outcome?, seen = [String]()
+        var answer = "Cancel", asked = [String](), opened = [URL]()
+        // Starts from nothing set up, unless told which methods are.
+        init(_ reader: Reader, _ account: String?, item: OnePasswordItem? = nil, key: Passkey? = nil, using: GoogleMethod? = nil) {
+            if let item { item.save() } else { OnePasswordItem.delete() }
+            if let key { key.save() } else { Passkey.delete() }
+            using?.use()
+            SignInWindow.forget()
+            weak var dialog: Dialog?
+            let before = Set(NSApplication.shared.windows)
+            choice = SignInChoice(offered: true, account: account, reader: reader, confirm: { question in
+                question.layout()
+                dialog?.asked = [question.messageText, question.informativeText] + question.buttons.map(\.title)
+                let index = question.buttons.firstIndex { $0.title == dialog?.answer }!
+                return .init(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index)
+            }, open: { dialog?.opened.append($0) })
+            window = NSApplication.shared.windows.first { !before.contains($0) }!
+            choice.onChoose = { [unowned self] in outcome = $0 }
+            reader.onAsk = { [unowned self] in seen += texts }
+            dialog = self
+            choice.show()
+            if using == nil { press("1Password") }
+        }
+        func remove(_ method: GoogleMethod, _ answer: String) {
+            self.answer = answer
+            views.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Remove \(method.name)" }!.performClick(nil)
+        }
+        func removable(_ method: GoogleMethod) -> Bool { views.contains { $0.accessibilityLabel() == "Remove \(method.name)" } }
+        func chosen(_ method: GoogleMethod) -> Bool { button(method.name).state == .on }
+        private func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
+        private var views: [NSView] { all(window.contentView!).filter { !$0.isHiddenOrHasHiddenAncestor } }
+        var picker: NSPopUpButton? { views.compactMap { $0 as? NSPopUpButton }.first }
+        var texts: [String] { views.compactMap { ($0 as? NSTextField)?.stringValue } }
+        func says(_ text: String) -> Bool { texts.contains(text) }
+        func button(_ title: String) -> NSButton { views.compactMap { $0 as? NSButton }.first { $0.title == title }! }
+        func press(_ title: String) { button(title).performClick(nil) }
+        // Press Continue and wait for a question, a problem, or the end.
+        func proceed() {
+            press("Continue")
+            let end = Date(timeIntervalSinceNow: 5)
+            repeat { wait(0.02) } while Date() < end && window.isVisible && !button("Continue").isEnabled
+        }
+        func wait(_ seconds: Double) { RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds)) }
+        var saved: String? { OnePasswordItem.saved()?.id }
+        // Every ending leaves either a finished setup or a dialog you can use again.
+        func stuck() -> Bool { window.isVisible ? !button("Continue").isEnabled : outcome == nil }
+    }
+    let home = OnePassword.Account(id: "home", email: "me@home.test", address: "my.1password.com")
+    let work = OnePassword.Account(id: "work", email: "User@example.com", address: "work.1password.com")
+    let me = "user@example.com"
+    let shared = [login("work", "s1", "team@example.com"), login("work", "s2", "ads@example.com")]
+
+    // The work account matches the address but only holds shared logins. Yours is in the other account.
+    for names in [[home, work], [work, home]] {
+        let reader = Reader(names)
+        reader.logins = ["work": shared, "home": [login("home", "h1", "me@home.test"), login("home", "h2", me)]]
+        let dialog = Dialog(reader, me)
+        check(dialog.window.level == .floating, "stay in front of other apps")
+        dialog.proceed()
+        check(dialog.outcome == .ready && dialog.saved == "h2", "find the login in the second account without asking")
+        check(reader.approvals == ["work", "home"] && Set(reader.reads) == ["h2"], "start with the likeliest account and read only your login")
+        check(dialog.seen.contains("Checking work.1password.com…")
+                && dialog.seen.contains("Not in work.1password.com. Checking my.1password.com, which needs its own approval…"), "say why it asks again")
+        check(!dialog.seen.contains { $0.contains("team@") || $0.contains("ads@") }, "never show other people's logins")
+        check(SignInWindow.remembered == me, "remember whose login it is")
+    }
+
+    // Stop once it's found.
+    let direct = Reader([home, work])
+    direct.logins = ["work": shared + [login("work", "w1", me)], "home": [login("home", "h2", me)]]
+    let first = Dialog(direct, me)
+    first.proceed()
+    check(first.outcome == .ready && first.saved == "w1" && direct.approvals == ["work"], "one approval when the likeliest account has it")
+
+    // One account needs no account names.
+    let single = Reader([work])
+    single.logins = ["work": shared + [login("work", "w1", me)]]
+    let alone = Dialog(single, me)
+    alone.proceed()
+    check(alone.outcome == .ready && alone.saved == "w1" && alone.seen.contains("Waiting for 1Password…"), "one account")
+
+    // An account that is declined, locked, signed out or slow doesn't hide a login in the other one.
+    for problem in [Problem.declined, .failed, .disconnected, .slow] {
+        let reader = Reader([work, home])
+        reader.problems = ["work": problem]
+        reader.logins = ["home": [login("home", "h2", me)]]
+        let dialog = Dialog(reader, me)
+        dialog.proceed()
+        check(dialog.outcome == .ready && dialog.saved == "h2", "carry on after \(problem)")
+        check(dialog.seen.contains("Couldn't use work.1password.com. Checking my.1password.com, which needs its own approval…"), "say it carried on")
+    }
+
+    // Declined where the login is: say which account, and let Continue try again.
+    let retry = Reader([work, home])
+    retry.logins = ["work": shared, "home": [login("home", "h2", me)]]
+    retry.problems = ["home": .declined]
+    let again = Dialog(retry, me)
+    again.proceed()
+    check(again.says("my.1password.com: \(Problem.declined.description)") && again.picker == nil && !again.stuck(), "name the account that was declined")
+    retry.problems = [:]
+    again.proceed()
+    check(again.outcome == .ready && again.saved == "h2", "try again after declining")
+
+    // Nowhere to be found: no list of other people's logins, and nothing saved.
+    for (names, logins) in [([work, home], ["work": shared]), ([work], ["work": shared]), ([work, home], [:]), ([work], [:])] {
+        let reader = Reader(names)
+        reader.logins = logins
+        let dialog = Dialog(reader, me)
+        dialog.proceed()
+        check(dialog.says("1Password has no Google login for \(me). Check that the item's username is that address and its website is google.com.")
+                && dialog.picker == nil && dialog.saved == nil && reader.reads.isEmpty && !dialog.stuck(), "say the login is missing")
+        dialog.press("Sign In Manually")
+        check(dialog.outcome == .notNow, "leave without 1Password")
+    }
+
+    // An incomplete copy doesn't hide a complete one, in the same account or the other.
+    for place in ["work", "home"] {
+        for problem in [Problem.noCode, .noPassword, .failed] {
+            let reader = Reader([work, home])
+            reader.logins = ["work": [login("work", "bad", me)]]
+            reader.logins[place, default: []].append(login(place, "good", me))
+            if problem == .noCode { reader.noCode = ["bad"] } else { reader.unreadable = ["bad": problem] }
+            let dialog = Dialog(reader, me)
+            dialog.proceed()
+            check(dialog.outcome == .ready && dialog.saved == "good", "skip a copy with \(problem)")
+        }
+    }
+    let bare = Reader([work])
+    bare.logins = ["work": [login("work", "w1", me)]]
+    bare.noCode = ["w1"]
+    let missing = Dialog(bare, me)
+    missing.proceed()
+    check(missing.says(Problem.noCode.description) && missing.saved == nil && !missing.stuck(), "say the 2FA code is missing")
+
+    // Several complete copies: only yours are offered.
+    let several = Reader([work, home])
+    several.logins = ["work": shared + [login("work", "w1", me, "Old"), login("work", "w2", me, "New")]]
+    let pick = Dialog(several, me)
+    pick.proceed()
+    check(pick.says("Which login do you use for the VPN?") && pick.picker?.itemTitles == ["\(me) — Old (Work)", "\(me) — New (Work)"]
+            && pick.outcome == nil, "choose between your own logins")
+    pick.picker?.selectItem(at: 1)
+    several.unreadable = ["w2": .declined]
+    pick.proceed()
+    check(pick.says(Problem.declined.description) && pick.picker?.indexOfSelectedItem == 1 && !pick.stuck(), "keep your choice after a problem")
+    several.unreadable = [:]
+    pick.proceed()
+    check(pick.outcome == .ready && pick.saved == "w2" && several.approvals == ["work"], "use the login you picked")
+
+    // Without an expected address, every account's logins are offered.
+    let unknown = Reader([work, home])
+    unknown.logins = ["work": [login("work", "w1", me)], "home": [login("home", "h1", "me@home.test")]]
+    let open = Dialog(unknown, nil)
+    open.proceed()
+    check(open.picker?.numberOfItems == 2 && open.outcome == nil, "ask when the address isn't known")
+    open.press("Passkey")
+    check(open.picker == nil, "switching to a passkey hides the question")
+    open.press("1Password")
+    check(open.picker == nil && !open.stuck(), "switching back starts over")
+    open.window.close()
+    for logins in [[login("work", "w1", me)], []] {
+        let reader = Reader([work])
+        reader.logins = ["work": logins]
+        let dialog = Dialog(reader, nil)
+        dialog.proceed()
+        check(logins.isEmpty ? dialog.says("1Password has no login for google.com.") && !dialog.stuck() : dialog.outcome == .ready, "one or no login, address not known")
+    }
+
+    // Two accounts at the same address are told apart by email.
+    let partner = OnePassword.Account(id: "partner", email: "partner@home.test", address: "my.1password.com")
+    let pair = Reader([home, partner])
+    pair.logins = ["partner": [login("partner", "p1", me)]]
+    let twins = Dialog(pair, me)
+    twins.proceed()
+    check(twins.outcome == .ready && twins.seen.contains("Not in me@home.test. Checking partner@home.test, which needs its own approval…"), "tell similar accounts apart")
+
+    // 1Password isn't there at all.
+    for problem in [Problem.missing, .disconnected] {
+        let reader = Reader([])
+        reader.listing = problem
+        let dialog = Dialog(reader, me)
+        dialog.proceed()
+        check(dialog.says(problem.description) && reader.approvals.isEmpty && !dialog.stuck(), "say what 1Password needs")
+    }
+
+    // Closing the dialog during a request ends the search, saves nothing and asks for nothing more.
+    let slow = Reader([work, home])
+    slow.logins = ["work": [login("work", "w1", me)], "home": [login("home", "h2", me)]]
+    slow.pause = 0.2
+    let closed = Dialog(slow, me)
+    closed.press("Continue")
+    closed.wait(0.08)
+    check(!closed.button("Continue").isEnabled && closed.button("Sign In Manually").isEnabled, "only leaving works during a request")
+    closed.press("Sign In Manually")
+    closed.wait(0.5)
+    check(closed.outcome == .notNow && closed.saved == nil && slow.approvals == ["work"] && !closed.window.isVisible, "stop when closed")
+
+    // First time: nothing in use, nothing to remove.
+    let fresh = Dialog(Reader([work]), me)
+    let firstTime = "Google checks it's you about once a week. Set this up once to skip typing your password and 2FA code."
+    check(fresh.says(firstTime) && !fresh.says("In use") && !fresh.says("Ready") && GoogleMethod.allCases.allSatisfy { !fresh.removable($0) }, "first time")
+    fresh.window.close()
+
+    // One set up: only that one can be removed, and there's nothing to continue to.
+    let key = Passkey(id: Data([1]), user: Data([2]), key: Data([3])), item = mineItem()
+    for method in GoogleMethod.allCases {
+        let reader = Reader([work])
+        let dialog = Dialog(reader, me, item: method == .onePassword ? item : nil, key: method == .passkey ? key : nil, using: method)
+        let other: GoogleMethod = method == .passkey ? .onePassword : .passkey
+        check(dialog.chosen(method) && dialog.says("In use") && !dialog.says("Ready"), "show which is in use")
+        check(dialog.removable(method) && !dialog.removable(other) && !dialog.button("Continue").isEnabled, "only remove what's set up")
+        dialog.press(other.name)
+        check(dialog.button("Continue").isEnabled && dialog.removable(method), "set up the other one")
+        dialog.press(method.name)
+        dialog.remove(method, "Cancel")
+        check(GoogleMethod.current() == method && dialog.says("In use") && dialog.opened.isEmpty, "changing your mind keeps it")
+        dialog.remove(method, "Remove")
+        check(dialog.asked.last == "Cancel" && dialog.asked[1].hasSuffix("You can choose again the next time Google asks."), "say what happens next")
+        check(GoogleMethod.current() == nil && !method.isReady() && dialog.opened.isEmpty, "remove it")
+        check(dialog.window.isVisible && dialog.says(firstTime) && dialog.chosen(.passkey) && !dialog.stuck(), "start over in the same dialog")
+        dialog.window.close()
+        check(dialog.outcome == .notNow && reader.approvals.isEmpty, "removing never asks 1Password")
+    }
+
+    // Both set up: switch either way without setting anything up again, and remove either.
+    for method in GoogleMethod.allCases {
+        let other: GoogleMethod = method == .passkey ? .onePassword : .passkey, reader = Reader([work])
+        let both = Dialog(reader, me, item: item, key: key, using: method)
+        check(both.chosen(method) && both.says("In use") && both.says("Ready") && both.removable(method) && both.removable(other)
+                && !both.button("Continue").isEnabled, "both set up")
+        both.press(other.name)
+        both.press("Continue")
+        check(both.outcome == .ready && GoogleMethod.current() == other && Passkey.saved() == key && OnePasswordItem.saved() == item
+                && reader.approvals.isEmpty, "switch and keep both")
+        let unused = Dialog(reader, me, item: item, key: key, using: method)
+        unused.remove(other, "Remove")
+        check(GoogleMethod.current() == method && !other.isReady() && unused.chosen(method) && !unused.says("Ready")
+                && !unused.asked[1].contains("instead") && !unused.asked[1].contains("next time"), "remove the one not in use")
+        unused.window.close()
+        let used = Dialog(reader, me, item: item, key: key, using: method)
+        used.remove(method, "Remove")
+        check(used.asked[1].hasSuffix("It will use \(other == .passkey ? "your passkey" : "1Password") instead."), "say what takes over")
+        check(GoogleMethod.current() == other && used.chosen(other) && used.says("In use") && !used.button("Continue").isEnabled, "the other one takes over")
+        used.window.close()
+    }
+
+    // Only the passkey has something to clean up at Google.
+    let google = Dialog(Reader([work]), me, item: item, key: key, using: .passkey)
+    google.remove(.onePassword, "Remove")
+    check(google.asked.dropFirst(2) == ["Remove", "Cancel"] && google.asked[1].contains("Nothing changes in 1Password."), "nothing to do in 1Password")
+    google.remove(.passkey, "Remove and Open Google Settings")
+    check(google.opened.map(\.absoluteString) == ["https://myaccount.google.com/signinoptions/passkeys?authuser=user@example.com"]
+            && Passkey.saved() == nil, "open the right account's passkeys")
+    google.window.close()
+
+    // Setting up 1Password keeps the passkey, and a login that has moved can be found again.
+    let added = Reader([work, home])
+    added.logins = ["home": [login("home", "h2", me)]]
+    let add = Dialog(added, me, item: item, key: key, using: .passkey)
+    add.remove(.onePassword, "Remove")
+    add.press("1Password")
+    add.proceed()
+    check(add.outcome == .ready && add.saved == "h2" && GoogleMethod.current() == .onePassword && Passkey.saved() == key, "set up 1Password next to a passkey")
+}
+
+private func mineItem() -> OnePasswordItem { .init(account: "work", vault: "v", id: "w1") }
 
 // The whole hidden sign-in, on pages built like Google's.
 private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCredentials) {
@@ -55,13 +365,14 @@ private func testOnePasswordPages(_ item: OnePasswordItem, _ login: GoogleCreden
     // changes before the page does, and pressing the old page's button goes the wrong way.
     func page(_ shown: String) -> String { """
         <body><div>\(shown)</div><div id=box></div><script>
-        let seen = '';
+        let seen = '', early = 0;
         const go = (path, html) => { history.pushState(null, '', '/v3/signin/challenge/' + path);
           setTimeout(() => document.getElementById('box').innerHTML = html, 1200) };
         const wrong = () => { document.title = 'pressed the old button' };
         const password = () => { seen += document.querySelector('input').value + ',';
           go('dp', "<button onclick='other()'>Try another way</button>") };
-        const other = () => go('selection', "<div data-challengetype=6 onclick='code()'>Get a code</div>");
+        // Google's page can miss the first press while it's still loading.
+        const other = () => early++ && go('selection', "<div data-challengetype=6 onclick='code()'>Get a code</div>");
         const code = () => go('totp', "<input type=tel name=totpPin id=totpPin><div id=totpNext><button onclick='finish()'>Next</button></div>");
         const finish = () => { document.title = seen + document.querySelector('input').value };
         document.getElementById('box').innerHTML = "<input type=password name=Passwd><div id=passwordNext><button onclick='password()'>Next</button></div><button onclick='wrong()'>Try another way</button>";
